@@ -1,0 +1,10 @@
+# Data pipeline defaults (DATA_SPEC.md). One source per training table (rule 3).
+source: era5                     # default long-history source (PLANNING.md §3)
+hourly: ml_core                  # preset from configs/variables.yaml
+daily: []
+variables_file: configs/variables.yaml
+
+paths:
+  raw: data/{site_id}/raw
+  interim: data/{site_id}/interim
+  processed: data/{site_id}/processed

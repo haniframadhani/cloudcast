@@ -1,0 +1,34 @@
+# One file per location. One trained model per site (AGENTS.md rule 8).
+# Site facts come from the sample CSV metadata (DATA_SPEC.md §1).
+site_id: kalimantan_0.18N_117.45E
+latitude: 0.17574692
+longitude: 117.449295
+elevation_m: 29.0
+timezone: Asia/Singapore        # IANA name, or "auto"
+
+# Schema-stage window = the 2-day sample in DATA_SPEC.md §1.
+# The real training range is undecided (TASKS.md T2.1 is a human decision).
+start_date: "2026-11-18"        # YYYY-MM-DD (quote it)
+end_date: "2026-11-19"
+
+# Models/sources: era5 is the default for the long training history.
+models: [era5]
+
+# Variables: a preset name from configs/variables.yaml, a comma string, or a YAML list.
+hourly: ml_core
+daily: []
+
+layout: per_model                # per_model | long | wide
+drop_empty_columns: true
+output_dir: "data/{site_id}/raw/api"
+overwrite: false                 # raw data is immutable: existing files are skipped
+
+chunk_days: 365                  # split long ranges into several requests (0 = single request)
+sleep_seconds: 0.5
+
+cache:
+  enabled: true
+  path: .cache/openmeteo
+  expire_after: -1               # seconds; -1 = never expire
+retries: 5
+backoff_factor: 0.2

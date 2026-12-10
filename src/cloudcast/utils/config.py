@@ -1,0 +1,311 @@
+"""Typed configuration loading for one site and the shared pipeline configs.
+
+Units: cloud cover is percent (0-100); horizons, lags and windows are hours.
+Dates are calendar dates as written in the site config.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import yaml
+
+# Source suffixes documented in DATA_SPEC.md §2. `best_match` is the Open-Meteo
+# API name for the `archive_best_match` blend (see fetch_open_meteo.py examples).
+KNOWN_SOURCES = (
+    "archive_best_match",
+    "best_match",
+    "ecmwf_ifs",
+    "ecmwf_ifs_analysis_long_window",
+    "era5_seamless",
+    "era5",
+    "era5_land",
+    "era5_ensemble",
+)
+TARGETS = ("cloud_cover", "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high")
+LAYOUTS = ("per_model", "long", "wide")
+DEVICES = ("auto", "cpu", "gpu")
+
+
+class ConfigError(ValueError):
+    """A config file is missing, malformed or internally inconsistent."""
+
+
+def project_root(start: Path | None = None) -> Path:
+    """Return the repository root (the directory holding pyproject.toml).
+
+    Walks up from ``start`` (default: the current working directory), so it does
+    not depend on the OS or on where the package is installed.
+    """
+    here = Path(start or Path.cwd()).resolve()
+    for candidate in (here, *here.parents):
+        if (candidate / "pyproject.toml").is_file():
+            return candidate
+    raise ConfigError(f"pyproject.toml not found in {here} or any parent directory")
+
+
+def load_yaml(path: Path) -> dict[str, Any]:
+    """Read a YAML mapping; raise ConfigError when missing or not a mapping."""
+    if not path.is_file():
+        raise ConfigError(f"config file not found: {path}")
+    with path.open(encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"config file must contain a mapping: {path}")
+    return data
+
+
+def _as_date(value: Any, key: str, path: Path) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError as exc:
+        raise ConfigError(f"{path}: {key} must be YYYY-MM-DD, got {value!r}") from exc
+
+
+def _as_float(value: Any, key: str, path: Path) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{path}: {key} must be a number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ConfigError(f"{path}: {key} must be finite, got {value!r}")
+    return number
+
+
+def _as_variable_spec(value: Any) -> tuple[str, ...]:
+    """Normalise a preset name, comma string, YAML list or None to a tuple."""
+    if value in (None, "", "none"):
+        return ()
+    if isinstance(value, str):
+        return tuple(part.strip() for part in value.split(",") if part.strip())
+    return tuple(str(item) for item in value)
+
+
+@dataclass(frozen=True)
+class SiteConfig:
+    """Site facts, read only from ``configs/sites/<site_id>.yaml`` (AGENTS.md rule 8)."""
+
+    site_id: str
+    latitude: float
+    longitude: float
+    elevation_m: float | None
+    timezone: str
+    start_date: date
+    end_date: date
+    models: tuple[str, ...]
+    hourly: tuple[str, ...]
+    daily: tuple[str, ...]
+    layout: str
+    output_dir: str
+
+    @property
+    def source(self) -> str | None:
+        """The single training source, or None when the download mixes sources."""
+        return self.models[0] if len(self.models) == 1 else None
+
+    def raw_dir(self, root: Path) -> Path:
+        """Directory for immutable raw downloads of this site."""
+        return root / self.output_dir.format(site_id=self.site_id)
+
+
+def load_site(site_id: str, root: Path | None = None) -> SiteConfig:
+    """Load and validate ``configs/sites/<site_id>.yaml``."""
+    base = Path(root) if root is not None else project_root()
+    path = base / "configs" / "sites" / f"{site_id}.yaml"
+    if not path.is_file():
+        available = sorted(p.stem for p in (base / "configs" / "sites").glob("*.yaml"))
+        raise ConfigError(f"site config not found: {path} (available: {available or 'none'})")
+    raw = load_yaml(path)
+
+    raw_site_id = str(raw.get("site_id") or "").strip()
+    if not raw_site_id:
+        raise ConfigError(f"{path}: site_id is required")
+    if raw_site_id != site_id:
+        raise ConfigError(f"{path}: site_id {raw_site_id!r} does not match file name {site_id!r}")
+
+    latitude = _as_float(raw.get("latitude"), "latitude", path)
+    longitude = _as_float(raw.get("longitude"), "longitude", path)
+    if not -90.0 <= latitude <= 90.0:
+        raise ConfigError(f"{path}: latitude must be in [-90, 90], got {latitude}")
+    if not -180.0 <= longitude <= 180.0:
+        raise ConfigError(f"{path}: longitude must be in [-180, 180], got {longitude}")
+
+    elevation = raw.get("elevation_m")
+    elevation_m = None if elevation is None else _as_float(elevation, "elevation_m", path)
+
+    timezone = str(raw.get("timezone") or "").strip()
+    if timezone != "auto":
+        if not timezone:
+            raise ConfigError(f"{path}: timezone is required (IANA name or 'auto')")
+        try:
+            ZoneInfo(timezone)
+        except ZoneInfoNotFoundError as exc:
+            raise ConfigError(f"{path}: unknown IANA timezone {timezone!r}") from exc
+
+    start_date = _as_date(raw.get("start_date"), "start_date", path)
+    end_date = _as_date(raw.get("end_date"), "end_date", path)
+    if start_date > end_date:
+        raise ConfigError(f"{path}: start_date {start_date} is after end_date {end_date}")
+
+    models = tuple(str(model).strip() for model in raw.get("models") or ())
+    if not models:
+        raise ConfigError(f"{path}: models must list at least one Open-Meteo source")
+    unknown = sorted(set(models) - set(KNOWN_SOURCES))
+    if unknown:
+        raise ConfigError(f"{path}: unknown source(s) {unknown}; allowed: {list(KNOWN_SOURCES)}")
+
+    layout = str(raw.get("layout") or "per_model")
+    if layout not in LAYOUTS:
+        raise ConfigError(f"{path}: layout must be one of {LAYOUTS}, got {layout!r}")
+
+    return SiteConfig(
+        site_id=raw_site_id,
+        latitude=latitude,
+        longitude=longitude,
+        elevation_m=elevation_m,
+        timezone=timezone,
+        start_date=start_date,
+        end_date=end_date,
+        models=models,
+        hourly=_as_variable_spec(raw.get("hourly")),
+        daily=_as_variable_spec(raw.get("daily")),
+        layout=layout,
+        output_dir=str(raw.get("output_dir") or "data/{site_id}/raw/api"),
+    )
+
+
+@dataclass(frozen=True)
+class DataConfig:
+    """Data-pipeline defaults: exactly one source per training table."""
+
+    source: str
+    hourly: tuple[str, ...]
+    daily: tuple[str, ...]
+    variables_file: Path
+    raw_dir: str
+    interim_dir: str
+    processed_dir: str
+
+
+def load_data(root: Path | None = None) -> DataConfig:
+    """Load and validate ``configs/data.yaml``."""
+    base = Path(root) if root is not None else project_root()
+    path = base / "configs" / "data.yaml"
+    raw = load_yaml(path)
+
+    source = str(raw.get("source") or "").strip()
+    if source not in KNOWN_SOURCES:
+        raise ConfigError(f"{path}: source must be one of {list(KNOWN_SOURCES)}, got {source!r}")
+
+    variables_file = Path(str(raw.get("variables_file") or "configs/variables.yaml"))
+    if not variables_file.is_absolute():
+        variables_file = base / variables_file
+    presets = load_yaml(variables_file) if variables_file.is_file() else {}
+    if not presets:
+        raise ConfigError(f"{path}: variable presets file is missing or empty: {variables_file}")
+
+    paths = raw.get("paths") or {}
+    return DataConfig(
+        source=source,
+        hourly=_as_variable_spec(raw.get("hourly")),
+        daily=_as_variable_spec(raw.get("daily")),
+        variables_file=variables_file,
+        raw_dir=str(paths.get("raw") or "data/{site_id}/raw"),
+        interim_dir=str(paths.get("interim") or "data/{site_id}/interim"),
+        processed_dir=str(paths.get("processed") or "data/{site_id}/processed"),
+    )
+
+
+@dataclass(frozen=True)
+class FeaturesConfig:
+    """Feature horizons, lags and rolling windows (all in hours)."""
+
+    targets: tuple[str, ...]
+    horizons_h: tuple[int, ...]
+    lags_h: tuple[int, ...]
+    rolling_windows_h: tuple[int, ...]
+
+    @property
+    def purge_gap_h(self) -> int:
+        """Minimum split gap: max horizon + max lag (AGENTS.md rule 2)."""
+        return max(self.horizons_h) + max(self.lags_h)
+
+
+def _as_positive_ints(value: Any, key: str, path: Path) -> tuple[int, ...]:
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ConfigError(f"{path}: {key} must be a non-empty list of positive integers")
+    try:
+        items = tuple(int(item) for item in value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{path}: {key} must contain integers, got {value!r}") from exc
+    if min(items) < 1:
+        raise ConfigError(f"{path}: {key} must be >= 1 hour, got {items}")
+    return items
+
+
+def load_features(root: Path | None = None) -> FeaturesConfig:
+    """Load and validate ``configs/features.yaml``."""
+    base = Path(root) if root is not None else project_root()
+    path = base / "configs" / "features.yaml"
+    raw = load_yaml(path)
+
+    targets = tuple(str(target).strip() for target in raw.get("targets") or ())
+    unknown = sorted(set(targets) - set(TARGETS))
+    if not targets or unknown:
+        raise ConfigError(f"{path}: targets must be a subset of {list(TARGETS)}, got {targets}")
+
+    return FeaturesConfig(
+        targets=targets,
+        horizons_h=_as_positive_ints(raw.get("horizons_h"), "horizons_h", path),
+        lags_h=_as_positive_ints(raw.get("lags_h"), "lags_h", path),
+        rolling_windows_h=_as_positive_ints(
+            raw.get("rolling_windows_h"), "rolling_windows_h", path
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    """Run defaults: seed, requested device and chronological split sizes."""
+
+    seed: int
+    device: str
+    val_years: int
+    test_years: int
+
+
+def load_train(root: Path | None = None) -> TrainConfig:
+    """Load and validate ``configs/train.yaml``."""
+    base = Path(root) if root is not None else project_root()
+    path = base / "configs" / "train.yaml"
+    raw = load_yaml(path)
+
+    try:
+        seed = int(raw.get("seed", 0))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{path}: seed must be an integer") from exc
+    if not 0 <= seed < 2**32:
+        raise ConfigError(f"{path}: seed must be in [0, 2**32), got {seed}")
+
+    device = str(raw.get("device") or "auto")
+    if device not in DEVICES:
+        raise ConfigError(f"{path}: device must be one of {DEVICES}, got {device!r}")
+
+    try:
+        val_years = int(raw.get("val_years", 2))
+        test_years = int(raw.get("test_years", 2))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{path}: val_years and test_years must be integers") from exc
+    if val_years < 1 or test_years < 1:
+        raise ConfigError(f"{path}: val_years and test_years must be >= 1")
+
+    return TrainConfig(seed=seed, device=device, val_years=val_years, test_years=test_years)

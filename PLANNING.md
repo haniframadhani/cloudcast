@@ -1,0 +1,130 @@
+# PLANNING.md
+
+## 1. Goal
+Build a reproducible pipeline that forecasts **cloud cover** at a point location from Open-Meteo historical data, starting with hourly horizons (1–72 h), comparing classical baselines, gradient boosting, and deep sequence models.
+
+Success = a model that **beats persistence and climatology by a meaningful margin** on a chronological hold-out set, at the horizons we care about (see §7).
+
+## 2. What we learned from the sample CSV
+(See `DATA_SPEC.md` for details.)
+- Site: lat 0.1757, lon 117.4493, 29 m, tz Asia/Singapore (UTC+8). Equatorial; cloud cover is dominated by a strong diurnal cycle and convective/monsoon variability.
+- Period: 2026-11-18 00:00 → 23:00 hourly (48 hourly rows, i.e. 2 days) plus a few trailing date-only daily rows.
+- 505 columns = `time` + 7 sources × ~72 variables: `archive_best_match`, `ecmwf_ifs`, `ecmwf_ifs_analysis_long_window`, `era5_seamless`, `era5`, `era5_land`, `era5_ensemble`. About 45 columns are entirely empty and many `*_spread_*` columns are sparse.
+- Cloud targets available: `cloud_cover`, `cloud_cover_low`, `cloud_cover_mid`, `cloud_cover_high` (%).
+- **Important:** all of this is model/reanalysis output, **not station or satellite observations**. We are learning to forecast a *modelled* cloud field.
+
+## 3. Problem formulation
+| Item | Default |
+|---|---|
+| Task | Multi-horizon regression of cloud cover (%), plus optional classification into cloud classes |
+| Targets | `cloud_cover` (primary); `cloud_cover_low/mid/high` (secondary, multi-output) |
+| Issue times | Every hour (rolling origin) |
+| Horizons | +1 … +24 h first, extend to +72 h |
+| Input window | Last 24–168 h of weather variables from a single source |
+| Output | Point forecast + uncertainty (quantiles 10/50/90) in phase 3 |
+| Location | **One model per location.** Each model is trained only on that site's data; a new place = download that place's data and retrain with the same code |
+
+### DECISIONs needing your input (defaults in bold)
+1. **Forecast type:** (a) *Autoregressive from past observations only* — uses history up to `t0` to predict `t0+h` (simple, fully supported by this data) vs (b) *Post-processing of NWP forecasts* — needs archived forecasts per lead time (Open-Meteo Historical Forecast / Previous Runs APIs). **Start with (a)**, evaluate (b) later.
+2. **Primary data source for the long history:** **`era5`** (consistent, long record) vs `archive_best_match` (blend of models; changes over time → non-stationary).
+3. **Horizon & resolution:** **hourly, 1–24 h first.**
+4. **Target definition:** raw % vs oktas/classes. **Raw %, with class metrics derived.**
+5. ~~Locations~~ **Resolved: one trained model per location.** First site = 0.1757 N, 117.4493 E. No shared multi-site model; other places are handled by retraining on their own data (see §6b).
+6. ~~Hardware / OS~~ **Resolved: CPU always works; AMD GPU (ROCm, Linux) optional for PyTorch models. Training and inference must run on any OS (Linux, Windows, macOS).** Developer machine is Linux.
+7. **Deliverable:** research notebook, CLI, or service/API?
+
+## 4. Data plan
+1. Parse the sample CSV into a clean tidy table (one source, hourly, UTC) → proves the schema handling.
+2. Write a downloader for Open-Meteo (Historical Weather API) for the chosen source and variables, chunked by year, cached as parquet. Respect rate limits and verify current API limits/docs before bulk download.
+3. Validate: hourly continuity, ranges, missingness, duplicate timestamps, DST not applicable (Asia/Singapore has none).
+4. Store in `data/interim/{source}_{lat}_{lon}.parquet`.
+
+Expected full-history size: ~86 years × 8,760 h ≈ 750k rows per site for ERA5 — small. Training is cheap; the bottleneck is experimentation discipline, not compute.
+
+## 5. Features (all causal)
+- **Target history:** lags (1,2,3,6,12,24,48,72,168 h), rolling mean/std/min/max (3,6,12,24 h) of cloud cover and layers.
+- **Thermo/humidity:** temperature, dew point, relative humidity, dew-point depression, vapour pressure deficit, total column water vapour (if present), pressure tendency (3,6 h).
+- **Dynamics:** wind speed/direction (as u,v components), gusts, boundary-layer height.
+- **Calendar:** sin/cos of local hour, day-of-year, month.
+- **Astronomical (deterministic, safe at any lead time):** solar zenith/elevation, `terrestrial_radiation`, `is_day`.
+- **Slow climate drivers (optional):** ENSO/MJO indices, if we add external data.
+- **Excluded as target-time inputs:** `sunshine_duration`, `shortwave/direct/diffuse_radiation`, `weather_code`, precipitation at the target time (they leak cloud information). They may appear only as *lagged* history (<= t0).
+
+## 6. Modelling roadmap (CPU default, optional AMD GPU)
+| Stage | Models | Purpose |
+|---|---|---|
+| 0 | Persistence, climatology (hour×month), diurnal-persistence | Floor to beat |
+| 1 | Ridge / ElasticNet on lag features (scikit-learn) | Linear reference |
+| 2 | **LightGBM**, direct multi-horizon (horizon as a feature, or one model per horizon) | Main model; fast on CPU |
+| 3 | Small **GRU** (1–2 layers, 64–128 units) and **TCN**, PyTorch CPU build | Sequence deep learning |
+| 4 | Small Transformer or N-HiTS-style MLP (optional, kept small) | Long-context comparison |
+| 5 | Probabilistic outputs: LightGBM quantile objective; NN with pinball loss | Uncertainty |
+
+Hardware notes: `device: auto|cpu|gpu` in config (ROCm PyTorch exposes AMD GPUs through the `torch.cuda` API). LightGBM stays on CPU. PyTorch models use the AMD GPU if ROCm is installed and supports the card, else CPU. Input windows <= 168 h, models under ~1M parameters, early stopping. Expected cost: LightGBM in minutes; GRU/TCN tens of minutes on CPU, faster on GPU. Large TFT/foundation models are out of scope.
+
+## 6a. OS & hardware portability
+| Concern | Decision |
+|---|---|
+| AMD GPU | PyTorch **ROCm** build, Linux only for practical purposes. Check the ROCm support matrix for your exact card; unsupported card → CPU fallback |
+| Windows / macOS | CPU PyTorch build is the guaranteed path (Apple Silicon may optionally use `mps`). AMD GPU support outside Linux is limited/experimental, so never rely on it |
+| Device selection | `device: auto` = GPU if available else CPU; `cpu` forces CPU. Chosen device is logged in every run |
+| Cross-OS training | Pure-Python deps, `pathlib`, no bash-only tooling. Entry point is a Python CLI (`python -m cloudcast ...`); a Makefile is optional convenience only |
+| Cross-OS inference | Export neural nets to **ONNX** and run with `onnxruntime` (CPU). LightGBM uses its native model file. Inference must not require PyTorch |
+| Data/model files | Parquet + YAML/JSON + ONNX/LightGBM files: all portable. Models trained on Linux must load on Windows/macOS |
+| CI | Tests on Ubuntu, Windows, macOS (CPU only) |
+
+## 6b. One location per model
+- Each site has `configs/sites/<site_id>.yaml` (lat, lon, elevation, timezone, source, date range). **No coordinates or timezones are hard-coded.** The current site is just the first config.
+- Data, experiments and models are namespaced by `site_id`: `data/<site_id>/`, `experiments/<site_id>/`, `models/<site_id>/<version>/`.
+- **Model bundle** = weights (or ONNX / LightGBM file), normalization stats, feature list and order, horizons, target definition, training date range, library versions, site metadata.
+- Inference **refuses to run** if the input data's lat/lon does not match the bundle's site (small tolerance), preventing use on the wrong place.
+- **New-place workflow:** copy a site config → set lat/lon/tz → `download` → `train` → `evaluate` → `export`. Same code, no edits.
+
+## 6c. Saving weights & inference without retraining
+Training is a one-off step per site; inference only **loads** saved weights.
+
+| Item | Decision |
+|---|---|
+| Location of weights | `models/<site_id>/<version>/`, one folder per trained version; each place has its own folder and its own weights, never shared |
+| Version id | UTC timestamp + short git hash, e.g. `20261204T101500Z_a1b2c3d` |
+| `latest` pointer | `models/<site_id>/latest.json` (plain file naming the active version; no symlinks, because Windows handles them poorly) |
+| Bundle contents | `bundle.json` (site metadata, target, horizons, feature list/order, training date range, library versions, git hash, SHA-256 of each file), `scaler.json`, `config.yaml`, `metrics.json`, plus the model files below |
+| LightGBM | native model files (`lgbm_*.txt`) |
+| Neural networks | `weights.safetensors` (safe, portable, no pickle) for retraining/fine-tuning, and `model.onnx` for inference |
+| Training checkpoints | `experiments/<site_id>/<run_id>/checkpoints/best` and `last` (weights + optimizer + epoch + RNG state) so interrupted training can **resume** |
+| GPU → CPU | Weights are saved device-independent; loading always uses `map_location="cpu"` first, so a model trained on the AMD GPU loads on any CPU-only OS |
+| Integrity | On load, verify SHA-256 and site match; fail with a clear message if missing or corrupt |
+| When to retrain | Only on demand (`train` command), or when new data is added / drift is detected. `predict` **never** trains. If no model exists for the site, it stops and tells the user to run `train` |
+| Promotion | A new version becomes active only after `promote` (default: only if it beats the current one on the validation metric) |
+| Git | Weights are **not** committed to normal git (`.gitignore`); share via Git LFS, release assets or a shared folder. Bundles are small (single site) |
+
+Loss notes: MAE/Huber for point forecasts; pinball loss for quantiles; consider BCE-style loss on `y/100` with sigmoid output to respect bounds.
+
+## 7. Evaluation (summary — see `EVALUATION.md`)
+Chronological split (train / validation / test) with a purge gap; walk-forward CV for model selection. Metrics per horizon: MAE, RMSE, bias, skill vs persistence and vs climatology; class accuracy / Brier score for clear/partly/overcast; calibration for quantiles. Slice by hour-of-day, month, wet vs dry season.
+
+## 8. Risks & mitigations
+| Risk | Mitigation |
+|---|---|
+| Learning a reanalysis cloud scheme, not real cloud | Be explicit in reports; later validate against satellite (e.g. Himawari) or station data |
+| Leakage via same-time radiation/sunshine variables | Feature allow-list in config; leakage unit tests |
+| Non-stationarity from model upgrades (best_match) | Use ERA5 for training; check by-year error drift |
+| Cloud cover is hard to predict beyond ~12–24 h in the tropics | Report skill by horizon; set expectations honestly |
+| Overfitting to 2-day sample | Sample is schema-only; no accuracy claims |
+| API rate limits / large downloads | Chunk by year, cache, retry with backoff |
+
+## 9. Milestones
+- **M0** Repo skeleton + sample CSV parser + tests
+- **M1** Full-history download for one site + EDA report
+- **M2** Baselines + evaluation harness
+- **M3** LightGBM multi-horizon beating baselines
+- **M4** Deep sequence models + comparison table
+- **M5** Probabilistic forecasts + calibration
+- **M6** Packaging (CLI/API), docs, final report
+
+## 10. Open questions log
+Add new questions here with date and who answered.
+- [ ] See DECISIONs in §3.
+- [ ] 2026-12-10: which training date range to use for the first site? (TASKS.md T2.1 is a human decision; the new site config only carries the 2-day sample window.)
+- [ ] 2026-12-10: `bontang.yaml` (0.136928, 117.4230776) does not match the first-site coordinates in §1/§3 (0.1757, 117.4493). Is it a second site to keep as `configs/sites/bontang.yaml`, or a stale copy?
+- [x] 2026-12-10: the sample CSV was missing from the checkout; found in `~/Downloads` and copied to `data/raw/open-meteo-0_18N117_45E29m.csv` (T0.2 done).

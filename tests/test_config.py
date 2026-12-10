@@ -1,0 +1,154 @@
+"""Config loading: valid files, rejected files and derived invariants."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from cloudcast.utils.config import (
+    ConfigError,
+    load_data,
+    load_features,
+    load_site,
+    load_train,
+    project_root,
+)
+from tests.helpers import VALID_SITE, write_yaml
+
+
+def test_project_root_finds_pyproject_from_nested_dir(repo: Path) -> None:
+    nested = repo / "src" / "cloudcast"
+    nested.mkdir(parents=True)
+    assert project_root(nested) == repo
+
+
+def test_project_root_raises_without_pyproject(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match="pyproject.toml not found"):
+        project_root(tmp_path)
+
+
+def test_load_site_returns_documented_site_facts(repo: Path) -> None:
+    site = load_site("test_site", repo)
+    assert site.site_id == "test_site"
+    assert (site.latitude, site.longitude) == (0.17574692, 117.449295)
+    assert site.elevation_m == 29.0
+    assert site.timezone == "Asia/Singapore"
+    assert site.hourly == ("ml_core",)
+    assert site.daily == ()
+    assert site.source == "era5"
+    assert site.raw_dir(repo) == repo / "data" / "test_site" / "raw" / "api"
+
+
+def test_load_site_splits_comma_variables(repo: Path) -> None:
+    data = dict(VALID_SITE, hourly="cloud_cover, cloud_cover_low")
+    write_yaml(repo / "configs" / "sites" / "test_site.yaml", data)
+    assert load_site("test_site", repo).hourly == ("cloud_cover", "cloud_cover_low")
+
+
+def test_source_is_none_when_download_mixes_models(repo: Path) -> None:
+    data = dict(VALID_SITE, models=["era5", "ecmwf_ifs"])
+    write_yaml(repo / "configs" / "sites" / "test_site.yaml", data)
+    assert load_site("test_site", repo).source is None
+
+
+def test_unknown_site_lists_available(repo: Path) -> None:
+    with pytest.raises(ConfigError, match=r"available: \['test_site'\]"):
+        load_site("nope", repo)
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"latitude": 95.0}, "latitude"),
+        ({"longitude": -200.0}, "longitude"),
+        ({"timezone": "Mars/Olympus"}, "timezone"),
+        ({"start_date": "2026-11-20"}, "after end_date"),
+        ({"models": []}, "models"),
+        ({"models": ["not_a_source"]}, "unknown source"),
+        ({"layout": "tall"}, "layout"),
+        ({"site_id": "other"}, "does not match file name"),
+    ],
+)
+def test_load_site_rejects_invalid_values(repo: Path, override: dict, message: str) -> None:
+    write_yaml(repo / "configs" / "sites" / "test_site.yaml", dict(VALID_SITE, **override))
+    with pytest.raises(ConfigError, match=message):
+        load_site("test_site", repo)
+
+
+def test_load_site_requires_dates(repo: Path) -> None:
+    data = {k: v for k, v in VALID_SITE.items() if k != "start_date"}
+    write_yaml(repo / "configs" / "sites" / "test_site.yaml", data)
+    with pytest.raises(ConfigError, match="start_date"):
+        load_site("test_site", repo)
+
+
+def test_load_features_derives_purge_gap(repo: Path) -> None:
+    features = load_features(repo)
+    assert features.targets == ("cloud_cover", "cloud_cover_low")
+    # max(horizons_h) + max(lags_h) = 24 + 168
+    assert features.purge_gap_h == 192
+
+
+def test_load_features_rejects_unknown_target(repo: Path) -> None:
+    write_yaml(
+        repo / "configs" / "features.yaml",
+        {"targets": ["temperature_2m"], "horizons_h": [1], "lags_h": [1], "rolling_windows_h": [3]},
+    )
+    with pytest.raises(ConfigError, match="targets"):
+        load_features(repo)
+
+
+def test_load_features_rejects_zero_horizon(repo: Path) -> None:
+    write_yaml(
+        repo / "configs" / "features.yaml",
+        {"targets": ["cloud_cover"], "horizons_h": [0], "lags_h": [1], "rolling_windows_h": [3]},
+    )
+    with pytest.raises(ConfigError, match="horizons_h"):
+        load_features(repo)
+
+
+def test_load_data_reads_presets(repo: Path) -> None:
+    data = load_data(repo)
+    assert data.source == "era5"
+    assert data.variables_file == repo / "configs" / "variables.yaml"
+
+
+def test_load_data_rejects_unknown_source(repo: Path) -> None:
+    write_yaml(
+        repo / "configs" / "data.yaml",
+        {"source": "era7", "variables_file": "configs/variables.yaml"},
+    )
+    with pytest.raises(ConfigError, match="source"):
+        load_data(repo)
+
+
+def test_load_data_requires_preset_file(repo: Path) -> None:
+    write_yaml(
+        repo / "configs" / "data.yaml",
+        {"source": "era5", "variables_file": "configs/missing.yaml"},
+    )
+    with pytest.raises(ConfigError, match="presets file"):
+        load_data(repo)
+
+
+def test_load_train_defaults(repo: Path) -> None:
+    train = load_train(repo)
+    assert train.seed == 0
+    assert train.device == "cpu"
+    assert (train.val_years, train.test_years) == (2, 2)
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"device": "tpu"}, "device"),
+        ({"seed": -1}, "seed"),
+        ({"val_years": 0}, "val_years"),
+    ],
+)
+def test_load_train_rejects_invalid_values(repo: Path, override: dict, message: str) -> None:
+    data = {"seed": 0, "device": "cpu", "val_years": 2, "test_years": 2, **override}
+    write_yaml(repo / "configs" / "train.yaml", data)
+    with pytest.raises(ConfigError, match=message):
+        load_train(repo)

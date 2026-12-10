@@ -1,0 +1,7 @@
+# Run defaults. The chosen device is logged in every run (AGENTS.md rule 9).
+seed: 0
+device: auto                     # auto | cpu | gpu (gpu = ROCm/CUDA via PyTorch)
+
+# Chronological split sizes in years (EVALUATION.md §1).
+val_years: 2
+test_years: 2
