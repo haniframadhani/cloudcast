@@ -7,7 +7,7 @@ Success = a model that **beats persistence and climatology by a meaningful margi
 
 ## 2. What we learned from the sample CSV
 (See `DATA_SPEC.md` for details.)
-- Site: lat 0.1757, lon 117.4493, 29 m, tz Asia/Singapore (UTC+8). Equatorial; cloud cover is dominated by a strong diurnal cycle and convective/monsoon variability.
+- Site: whatever lat/lon/elevation/tz the site config says (site facts live only in `configs/sites/<site_id>.yaml`; one example config ships with the repo). The sample is from an equatorial location, so cloud cover is dominated by a strong diurnal cycle and convective/monsoon variability.
 - Period: 2026-11-18 00:00 → 23:00 hourly (48 hourly rows, i.e. 2 days) plus a few trailing date-only daily rows.
 - 505 columns = `time` + 7 sources × ~72 variables: `archive_best_match`, `ecmwf_ifs`, `ecmwf_ifs_analysis_long_window`, `era5_seamless`, `era5`, `era5_land`, `era5_ensemble`. About 45 columns are entirely empty and many `*_spread_*` columns are sparse.
 - Cloud targets available: `cloud_cover`, `cloud_cover_low`, `cloud_cover_mid`, `cloud_cover_high` (%).
@@ -29,15 +29,15 @@ Success = a model that **beats persistence and climatology by a meaningful margi
 2. **Primary data source for the long history:** **`era5`** (consistent, long record) vs `archive_best_match` (blend of models; changes over time → non-stationary).
 3. **Horizon & resolution:** **hourly, 1–24 h first.**
 4. **Target definition:** raw % vs oktas/classes. **Raw %, with class metrics derived.**
-5. ~~Locations~~ **Resolved: one trained model per location.** First site = 0.1757 N, 117.4493 E. No shared multi-site model; other places are handled by retraining on their own data (see §6b).
+5. ~~Locations~~ **Resolved: one trained model per location.** The first site is whichever `configs/sites/<site_id>.yaml` you train; site facts come only from that file. No shared multi-site model; other places are handled by retraining on their own data (see §6b).
 6. ~~Hardware / OS~~ **Resolved: CPU always works; AMD GPU (ROCm, Linux) optional for PyTorch models. Training and inference must run on any OS (Linux, Windows, macOS).** Developer machine is Linux.
 7. **Deliverable:** research notebook, CLI, or service/API?
 
 ## 4. Data plan
 1. Parse the sample CSV into a clean tidy table (one source, hourly, UTC) → proves the schema handling.
 2. Write a downloader for Open-Meteo (Historical Weather API) for the chosen source and variables, chunked by year, cached as parquet. Respect rate limits and verify current API limits/docs before bulk download.
-3. Validate: hourly continuity, ranges, missingness, duplicate timestamps, DST not applicable (Asia/Singapore has none).
-4. Store in `data/interim/{source}_{lat}_{lon}.parquet`.
+3. Validate: hourly continuity, ranges, missingness, duplicate timestamps, and DST behaviour of the site timezone (check with `zoneinfo`; some zones have none).
+4. Store in `data/<site_id>/interim/<source>_hourly.parquet` (plus a JSON quality report).
 
 Expected full-history size: ~86 years × 8,760 h ≈ 750k rows per site for ERA5 — small. Training is cheap; the bottleneck is experimentation discipline, not compute.
 
@@ -125,6 +125,7 @@ Chronological split (train / validation / test) with a purge gap; walk-forward C
 ## 10. Open questions log
 Add new questions here with date and who answered.
 - [ ] See DECISIONs in §3.
-- [ ] 2026-12-10: which training date range to use for the first site? (TASKS.md T2.1 is a human decision; the new site config only carries the 2-day sample window.)
-- [ ] 2026-12-10: `bontang.yaml` (0.136928, 117.4230776) does not match the first-site coordinates in §1/§3 (0.1757, 117.4493). Is it a second site to keep as `configs/sites/bontang.yaml`, or a stale copy?
-- [x] 2026-12-10: the sample CSV was missing from the checkout; found in `~/Downloads` and copied to `data/raw/open-meteo-0_18N117_45E29m.csv` (T0.2 done).
+- [ ] 2026-12-10: which training date range to use for the first site? **Resolved 2026-12-10 (human): earliest available → latest available, not "today".** Site config now 1940-01-01 → 2026-12-05 (last ~5 days excluded because the archive API fills them late and may return NaN).
+- [x] 2026-12-10: a stray root-level site YAML did not match the example site config under `configs/sites/`. Is it a second site to keep, or a stale copy? **Resolved 2026-12-10 (human: "remove everything duplicate or unused"): stale copy, deleted.** A new second site starts from the example site config under `configs/sites/` (see the `new-site` skill).
+- [x] 2026-12-10: the sample CSV was missing from the checkout; found in `~/Downloads` and copied to the read-only path in `data/raw/` (T0.2 done).
+- [ ] 2026-12-11: hour-of-day features when a site's historic zone offset differs from its current one (some zones changed offset in the past; the downloader's `time_local` reflects the historic offset): use the historic offset (zoneinfo per timestamp) or one fixed offset from the site config? Affects T4.1; decide before building calendar features.

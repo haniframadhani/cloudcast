@@ -6,31 +6,32 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human dec
 
 ## Phase 0 — Setup (M0)
 - [x] T0.1 Create repo skeleton from `AGENTS.md` §3, `pyproject.toml`, `ruff`, `pytest` config, Typer CLI entry `python -m cloudcast` (no Makefile; CLI has `setup-check` plus registered model commands that stop with exit 2)
-- [x] T0.2 Copy sample CSV to `data/raw/open-meteo-0_18N117_45E29m.csv` (read-only) — copied from `~/Downloads/open-meteo-0.18N117.45E29m.csv` (sha256 `817bb94d…0f82`, byte-identical) and `chmod 444`; verified 505 columns, 48 hourly + 3 daily rows, 45 all-NaN columns, metadata 0.17574692 / 117.449295 / 29.0 m / UTC+8 (matches `DATA_SPEC.md` §1)
+- [x] T0.2 Copy sample CSV to `data/raw/openmeteo_sample.csv` (read-only) — sha256 `817bb94d…0f82`, byte-identical to the original download, `chmod 444`; verified 505 columns, 48 hourly + 2 daily rows. Site facts stay inside the file (docs never hard-code them).
 - [x] T0.3 Config system (`configs/*.yaml`), seeding util, logging util, `get_device()` helper (`auto|cpu|gpu`, ROCm-aware, safe CPU fallback, logs choice) — `src/cloudcast/utils/{config,seeding,logging,device}.py` + tests
 - [x] T0.5 **(H)** Record GPU model + ROCm version; check PyTorch ROCm support; write install steps in README — resolved: GPU is AMD Radeon Vega iGPU (Picasso/Raven 2), ROCm not installed, card absent from the ROCm supported-GPU matrix → CPU path, `device: auto` → `cpu`. Machine facts now live only in the git-ignored `LOCAL_ENVIRONMENT.md` (AGENTS.md rule 13); README keeps generic CPU/ROCm install steps
 - [x] T0.4 CI: lint + tests on Ubuntu, Windows, macOS (CPU) — `.github/workflows/ci.yml`: ruff job (3.11) + test matrix {ubuntu, windows, macos} × {3.11, 3.14}, CPU only; `tzdata` added for Windows zoneinfo. Inert until the repo is under git
-- [x] T0.6 `configs/sites/<site_id>.yaml` schema + loader; first site config from the sample CSV metadata (0.1757, 117.4493, 29 m, Asia/Singapore) — `configs/sites/kalimantan_0.18N_117.45E.yaml`, `load_site()`; dates are the 2-day sample window until T2.1
+- [x] T0.6 `configs/sites/<site_id>.yaml` schema + loader; first site config from the sample CSV metadata — one example config under `configs/sites/`, `load_site()`; dates are the 2-day sample window until T2.1
 - [x] T0.7 `setup-check` command (OS, Python, torch build, ROCm/HIP availability, onnxruntime, lightgbm) — also reports resolved device and site configs
 - [x] T0.8 Install docs: CPU install for Linux/Windows/macOS; ROCm install notes for Linux AMD GPU — README "Install" + "Hardware of this machine" sections
 
 ## Phase 1 — Data parsing & sample EDA (M0)
-- [ ] T1.1 `parse_openmeteo_csv.py`: read 3-line metadata header (lat, lon, elevation, utc_offset, tz) + data table
-  - Acceptance: returns metadata dict + DataFrame; handles `NaN` strings
-- [ ] T1.2 Split hourly rows (`YYYY-MM-DDTHH:MM`) from daily rows (date-only) into separate frames
-- [ ] T1.3 Column-name parser: `variable_source (unit)` → tidy long/wide per source; source list: `archive_best_match`, `ecmwf_ifs`, `ecmwf_ifs_analysis_long_window`, `era5_seamless`, `era5`, `era5_land`, `era5_ensemble`
-- [ ] T1.4 Drop all-NaN columns; report per-source availability of cloud-cover columns
-- [ ] T1.5 Convert time from local (UTC+8) to UTC; assert 48 hourly, monotonic, unique
-- [ ] T1.6 Unit tests with a tiny fixture from the sample
-- [ ] T1.7 Notebook `01_sample_eda.ipynb`: diurnal cloud pattern, correlation of cloud layers, agreement between sources (era5 vs ifs vs best_match)
+- [x] T1.1 `src/cloudcast/data/parse_openmeteo_csv.py`: read 2-line metadata header + data table; returns metadata dict + DataFrame; handles `NaN` and `(undefined)`/empty units
+- [x] T1.2 Split hourly (`YYYY-MM-DDTHH:MM`) from daily (date-only); the sample has a *second* daily header + 2 daily rows, so the parser reads blocks, drops the repeated `time` row, and drops columns that belong only to the other block
+- [x] T1.3 `parse_column()`: `variable_source (unit)` → `Column(variable, source, unit)`; longest-source-first match (underscores in source names), non-greedy variable
+- [x] T1.4 `drop_empty_columns()` + `availability()`; per-source cloud availability: `era5` 48/48, `era5_land` 0/0 (no clouds), others 48/48
+- [x] T1.5 `to_utc_index()` (site-local → UTC) + `validate_hourly_index()`; sample = 48 hourly, monotonic, unique, 1 h steps, 2026-11-17 16:00Z → 2026-11-19 15:00Z
+- [x] T1.6 Unit tests: `tests/test_parse_openmeteo_csv.py` (22 tests) + tiny fixture `tests/fixtures/openmeteo_tiny.csv`; sample smoke test skips when the CSV is absent
+- [x] T1.7 `notebooks/01_sample_eda.ipynb` — diurnal cloud layers, layer correlation, source agreement; run with `jupyter lab notebooks/01_sample_eda.ipynb` (human executes)
+  - Note: `era5_seamless` == `era5` exactly over the sample window; `archive_best_match`/`ecmwf_ifs` agree (r≈1.0) but differ from `era5` by ~30 pp mean
 
 ## Phase 2 — Full-history data (M1)
-- [ ] T2.1 **(H)** Confirm source (`era5` default), variables, start year (first site: 0.1757, 117.4493; later sites reuse the same pipeline)
-- [ ] T2.2 Variable allow-list in `configs/data.yaml` (cloud layers, T, RH, dew point, pressure, wind, precip, boundary layer height, water vapour, radiation for lag-only use)
-- [~] T2.3 (first version: `download_openmeteo.py` + `configs/variables.yaml` + site config, tested offline; still to wire into `python -m cloudcast download`) `download.py`: Open-Meteo Historical Weather API, hourly, chunked by year, retry/backoff, cache to `data/raw/api/`
-  - Verify current API docs/limits before bulk download
-- [ ] T2.4 `clean.py`: build continuous hourly UTC index, report gaps, clip ranges, write parquet to `data/interim/`
-- [ ] T2.5 Data-quality report (missingness by year, range checks, source changes, cloud-cover distribution)
+- [x] T2.1 **(H)** Confirm source (`era5` default), variables, start year (later sites reuse the same pipeline) — resolved 2026-12-10 (human): source `era5`, variables `ml_core` preset, **earliest available → latest available**; site config now 1940-01-01 → 2026-12-05 (last ~5 days excluded, archive API fills them late)
+- [x] T2.2 Variable allow-list in `configs/data.yaml` (cloud layers, T, RH, dew point, pressure, wind, precip, boundary layer height, water vapour, radiation for lag-only use) — `hourly: ml_core` preset in `configs/variables.yaml` (32 variables, exactly the downloaded set); radiation/sunshine/weather_code are lag-only by `DATA_SPEC.md` §5
+- [~] T2.3 (first version: `fetch_open_meteo.py` + `configs/variables.yaml` + site config, tested offline; still to wire into `python -m cloudcast download`) `download.py`: Open-Meteo Historical Weather API, hourly, chunked by year, retry/backoff, cache to `data/<site_id>/raw/api/`
+  - Note 2026-12-11: full history fetched for the first site (era5, 1940-01-01 → 2026-12-05, 87 chunks): `data/<site_id>/raw/api/..._hourly_era5.csv` = 762,024 rows × 34 cols (32 variables + `time_utc`/`time_local`), 199 MB, git-ignored. Meta JSON next to it. Still to do: fold the script into `src/cloudcast/data/download.py` and point `cloudcast download` at it; verify current API docs/limits before changing the bulk download.
+- [x] T2.4 `clean.py`: build continuous hourly UTC index, report gaps, clip ranges, write parquet to `data/interim/` — `src/cloudcast/data/clean.py` + `python -m cloudcast clean --site <site_id>`, tests in `tests/test_clean.py`
+  - Real run: 762,024 rows, 32 columns, **0 missing hours**, 0 duplicates, 0 clipped values (era5 is already in range). Output `data/<site_id>/interim/era5_hourly.parquet` (46 MB) + `era5_hourly.json`, both git-ignored.
+- [~] T2.5 Data-quality report (missingness by year, range checks, source changes, cloud-cover distribution) — partial: `era5_hourly.json` has NaNs by column. Findings: 6 leading hours all-NaN (era5 coverage starts 1940-01-01 06:00 local); `boundary_layer_height` + `total_column_integrated_water_vapour` missing 4,374 h (182 days) in 2024; 13-15 NaNs near the start for precipitation/weather_code/radiation/gusts. Cloud cover p50 = 97 %, mean = 84.9 % (U-shaped, expected). Still to do: the by-year markdown report.
 - [ ] T2.6 Notebook `02_full_eda.ipynb`: seasonality, diurnal cycle by month, autocorrelation (ACF) by lag, U-shaped distribution of cloud %, ENSO/monsoon effects
 
 ## Phase 3 — Splits, baselines, harness (M2)

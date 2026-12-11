@@ -9,9 +9,11 @@ compatibility: opencode
 - Read first: `PLANNING.md` §6b/§6c, AGENTS.md rules 8 and 10, `TASKS.md`.
 - Enforce one model = one location. Never train on several sites, never
   reuse another site's model, never build a shared multi-site model.
-- Copy an existing site config as template. On disk now: `bontang.yaml`.
-  Target location: `configs/sites/<site_id>.yaml` (`PLANNING.md` §6b).
-  Confirm the actual path before editing.
+- Copy an existing site config as template. The repo ships one example
+  under `configs/sites/`; target location: `configs/sites/<site_id>.yaml`
+  (`PLANNING.md` §6b). Confirm the actual path before editing.
+- Never write the site id, coordinates, elevation or timezone into docs,
+  README, skills or tests — use `<site_id>` (AGENTS.md rule 8).
 - Set only in the site YAML: `site_id`, latitude, longitude, timezone,
   start/end dates, source/models, variables/layout. Hard-code no
   coordinates, timezone, source or path in code.

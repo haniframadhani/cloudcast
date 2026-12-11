@@ -12,6 +12,9 @@ __pycache__/
 
 # Downloaded Open-Meteo data (raw files are immutable, see AGENTS.md rule 6)
 data/*/raw/api/
+# Derived data (rebuilt from raw downloads; keep the repo slim)
+data/*/interim/
+data/*/processed/
 
 # Trained weights are not committed (AGENTS.md rule 10)
 models/*/*/

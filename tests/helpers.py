@@ -8,10 +8,10 @@ import yaml
 
 VALID_SITE = {
     "site_id": "test_site",
-    "latitude": 0.17574692,
-    "longitude": 117.449295,
-    "elevation_m": 29.0,
-    "timezone": "Asia/Singapore",
+    "latitude": 12.34,
+    "longitude": 56.78,
+    "elevation_m": 100.0,
+    "timezone": "Etc/UTC",
     "start_date": "2026-11-18",
     "end_date": "2026-11-19",
     "models": ["era5"],

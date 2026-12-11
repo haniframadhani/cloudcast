@@ -6,10 +6,11 @@ longitude: 117.449295
 elevation_m: 29.0
 timezone: Asia/Singapore        # IANA name, or "auto"
 
-# Schema-stage window = the 2-day sample in DATA_SPEC.md §1.
-# The real training range is undecided (TASKS.md T2.1 is a human decision).
-start_date: "2026-11-18"        # YYYY-MM-DD (quote it)
-end_date: "2026-11-19"
+# Download/training window: full ERA5 archive at this point (1940-01-01 onward).
+# era5 reanalysis is the single training source (PLANNING.md decision 2); the last
+# ~5 days are excluded because the archive API fills them late (may be NaN).
+start_date: "1940-01-01"        # YYYY-MM-DD (quote it)
+end_date: "2026-12-05"
 
 # Models/sources: era5 is the default for the long training history.
 models: [era5]

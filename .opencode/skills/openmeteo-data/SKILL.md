@@ -8,9 +8,11 @@ compatibility: opencode
 
 - Read first: script docstring/`--help`, site YAML, `DATA_SPEC.md` §§2, 8.
 - Confirm actual filenames first. On disk now: downloader `fetch_open_meteo.py`
-  (its examples say `download_openmeteo.py`), presets `variable.yaml`, site
-  template `bontang.yaml`. Docs target `configs/variables.yaml` and
-  `configs/sites/<site_id>.yaml` (`TASKS.md` T2.3). Never assume a path exists.
+  (its examples say `download_openmeteo.py`), presets `configs/variables.yaml`,
+  site configs `configs/sites/<site_id>.yaml`. `python -m cloudcast download`
+  stays pending until `TASKS.md` T2.3. Never assume a path exists.
+- The downloader resolves `variables_file` relative to the site YAML, so a
+  config in `configs/sites/` picks up `configs/variables.yaml`.
 - Edit only the site YAML for site facts: `site_id`, latitude, longitude,
   timezone, start/end dates, `models`, `hourly`, `daily`, `layout`,
   `chunk_days`, `output_dir`. Hard-code no coordinates, timezone or path.

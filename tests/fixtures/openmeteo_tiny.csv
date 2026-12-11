@@ -1,0 +1,8 @@
+latitude,longitude,elevation,utc_offset_seconds,timezone,timezone_abbreviation
+12.34,56.78,100.0,3600,Etc/UTC,UTC+1
+
+time,cloud_cover_archive_best_match (%),cloud_cover_era5 (%),cloud_cover_low_era5 (%),temperature_2m_era5 (°C),snowfall_era5_land (cm)
+2026-11-18T00:00,71,94,2,27.7,NaN
+2026-11-18T01:00,58,97,0,NaN,NaN
+time,weather_code_archive_best_match (wmo code),temperature_2m_mean_era5 (°C)
+2026-11-18,53,29.0

@@ -5,8 +5,10 @@ Read this file first, then `PLANNING.md` (why/what), `TASKS.md` (what to do next
 
 ## 1. Mission
 Predict future cloud cover (total, and low/mid/high layers, in %) for a point location
-(initial site: lat 0.1757, lon 117.4493, elevation 29 m, East Kalimantan, Indonesia; tz `Asia/Singapore`, UTC+8)
-using hourly historical data downloaded from Open-Meteo. Start small (2-day sample CSV), scale to all available history.
+using hourly historical data downloaded from Open-Meteo. Site facts (lat, lon, elevation,
+timezone, dates, source) live **only** in `configs/sites/<site_id>.yaml` — never in docs,
+code or tests (rule 8). The repo ships one example site config under `configs/sites/`.
+Start small (2-day sample CSV), scale to all available history.
 
 ## 2. Golden rules (do not break)
 1. **No leakage.** A feature at time `t` may only use information available at or before the forecast issue time `t0`. Same-timestamp target-adjacent variables (e.g. `sunshine_duration`, `shortwave_radiation`, `weather_code`) at the *target* time are forbidden as inputs. See `DATA_SPEC.md` §5.
@@ -15,8 +17,8 @@ using hourly historical data downloaded from Open-Meteo. Start small (2-day samp
 4. **Always compare to baselines** (persistence, climatology, diurnal-persistence) before claiming a model works. See `EVALUATION.md`.
 5. **Reproducibility.** Fixed seeds, config-driven runs, every experiment logged to `experiments/` with config + git hash + metrics.
 6. **Raw data is immutable.** Never edit files in `data/raw/`. All cleaning is code in `src/` that writes to `data/interim/` or `data/processed/`.
-7. **Store timestamps in UTC internally**; convert to local (UTC+8) only for plotting and local-time features (hour-of-day).
-8. **One model = one location.** Never train on several sites or reuse a model for another site. Site facts (lat, lon, elevation, tz, source, dates) come only from `configs/sites/<site_id>.yaml`; no hard-coded coordinates, time zones or paths.
+7. **Store timestamps in UTC internally**; convert to the site's local time (timezone from the site config) only for plotting and local-time features (hour-of-day).
+8. **One model = one location.** Never train on several sites or reuse a model for another site. Site facts (lat, lon, elevation, tz, source, dates) come only from `configs/sites/<site_id>.yaml`; no hard-coded coordinates, time zones or paths — **and no specific location in docs, README, skills or tests** (they use `<site_id>`; the repo ships one example config under `configs/sites/`).
 9. **OS- and hardware-agnostic.** Code must run on CPU on Linux, Windows and macOS, and on AMD GPU (ROCm) where available. Pick the device only via `utils/device.py::get_device(cfg)`. Use `pathlib`; no bash-only commands, OS-specific paths or NVIDIA assumptions.
 10. **Train once, infer many times.** Trained weights are saved per site under `models/<site_id>/<version>/`. `predict` loads the active version and never trains or fine-tunes. Save weights device-independent (load with `map_location="cpu"`), use `safetensors`/ONNX/LightGBM native files, never `torch.load` on untrusted pickles. Verify the bundle's site and SHA-256 on load. Weights are git-ignored.
 11. **Agents never run training or inference.** The human runs them. An agent must **not** execute `train`, `predict`, `evaluate` on real data, `export`, or any code that fits a model, loads trained weights, or generates forecasts (e.g. `model.fit`, `lgb.train`, `trainer.fit`, an ONNX/`onnxruntime` session on a real model), whether directly, through a notebook, in the background, or inside a "quick check". Instead the agent:
@@ -27,6 +29,7 @@ using hourly historical data downloaded from Open-Meteo. Start small (2-day samp
     Still allowed: reading/editing files, linting, type-checking, `--dry-run` options, dataset/schema/feature-shape checks that do not touch a model, and unit tests that use stubs/mocks instead of real training or inference. Tests that really train or predict must carry `@pytest.mark.needs_run`, are **excluded by default** (`addopts = -m "not needs_run"`), and are run only by the human or CI. Data download is not covered by this rule unless the human says otherwise. If a task seems to require running training or inference to proceed, stop and ask the human.
 12. **Ask the human** when a decision is marked `DECISION` in `PLANNING.md` and not yet resolved, or when a change would alter the target, split, or metrics.
 13. **Machine facts are local, not project facts.** Hardware, OS, GPU/ROCm version, resolved device and installed packages describe one machine, not the project. Record them only in the git-ignored `LOCAL_ENVIRONMENT.md` (create it if missing; never commit it). Never put them in `README.md`, other docs, `configs/`, `src/`, or tests, and never let a default or a test depend on them. Read `LOCAL_ENVIRONMENT.md` only as a hint for the current machine and confirm with `python -m cloudcast setup-check`; never assume it applies to another machine. If a CI runner or a new machine differs, that is expected — record its facts in its own `LOCAL_ENVIRONMENT.md`.
+14. **Fetch the data if it does not exist.** Downloaded data is git-ignored so the repo stays slim for sharing, so a fresh checkout has no training data. Before any task that reads real data, check `data/<site_id>/raw/api/`; if it is missing or empty, run `python fetch_open_meteo.py --config configs/sites/<site_id>.yaml` (one-off install: `pip install -e ".[download]"`). The downloader skips files that already exist and never overwrites raw data (rule 6). Agents may download data (rule 11 does not cover downloads); if the API is unreachable, stop and tell the human instead of faking data.
 
 ## 3. Repository layout (target)
 ```
@@ -76,6 +79,9 @@ cloud-forecast/
 ```
 python -m cloudcast setup-check                  # OS, Python, torch build, device (cpu/gpu), onnxruntime, lightgbm
 python -m cloudcast download --site <site_id>    # Open-Meteo data for that site
+# (until T2.3 wires `cloudcast download`, the active downloader is:)
+python fetch_open_meteo.py --config configs/sites/<site_id>.yaml   # git-ignored output -> data/<site_id>/raw/api/
+python -m cloudcast clean    --site <site_id>    # raw CSVs -> data/<site_id>/interim/<source>_hourly.parquet + json report
 python -m cloudcast features --site <site_id>
 python -m cloudcast train    --site <site_id> --config configs/lgbm_baseline.yaml --device auto
 python -m cloudcast evaluate --site <site_id> --run <run_id>

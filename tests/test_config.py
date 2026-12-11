@@ -31,9 +31,9 @@ def test_project_root_raises_without_pyproject(tmp_path: Path) -> None:
 def test_load_site_returns_documented_site_facts(repo: Path) -> None:
     site = load_site("test_site", repo)
     assert site.site_id == "test_site"
-    assert (site.latitude, site.longitude) == (0.17574692, 117.449295)
-    assert site.elevation_m == 29.0
-    assert site.timezone == "Asia/Singapore"
+    assert (site.latitude, site.longitude) == (12.34, 56.78)
+    assert site.elevation_m == 100.0
+    assert site.timezone == "Etc/UTC"
     assert site.hourly == ("ml_core",)
     assert site.daily == ()
     assert site.source == "era5"

@@ -17,7 +17,8 @@ from typing import Annotated
 import typer
 
 from cloudcast import __version__
-from cloudcast.utils.config import ConfigError, load_train, project_root
+from cloudcast.data.clean import CleanError, build_table, write_interim
+from cloudcast.utils.config import ConfigError, load_data, load_site, load_train, project_root
 from cloudcast.utils.device import DeviceError, get_device
 
 app = typer.Typer(
@@ -91,6 +92,30 @@ def download(
 ) -> None:
     """Download Open-Meteo history for one site (raw data is never overwritten)."""
     _pending("download", "T2.3")
+
+
+@app.command()
+def clean(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+) -> None:
+    """Build the hourly UTC parquet from raw downloads (no model involved)."""
+    root = project_root()
+    data_cfg = load_data(root)
+    try:
+        site_cfg = load_site(site, root)
+        table, report = build_table(site_cfg.raw_dir(root), data_cfg.source)
+    except (ConfigError, CleanError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+
+    interim_dir = root / data_cfg.interim_dir.format(site_id=site)
+    path = write_interim(table, report, interim_dir)
+    typer.echo(f"wrote {path}")
+    typer.echo(
+        f"{report['rows']} rows, {report['columns']} columns, "
+        f"{report['missing_hours']} missing hours, "
+        f"{len(report['missing_by_column'])} columns with NaN"
+    )
 
 
 @app.command()

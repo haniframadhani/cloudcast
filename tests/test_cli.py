@@ -20,7 +20,7 @@ def test_setup_check_reports_environment() -> None:
 def test_help_lists_documented_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for command in ("setup-check", "download", "train", "evaluate", "export", "predict"):
+    for command in ("setup-check", "download", "clean", "train", "evaluate", "export", "predict"):
         assert command in result.output
 
 
@@ -36,3 +36,9 @@ def test_train_stops_with_pending_message() -> None:
 def test_train_requires_a_config_option() -> None:
     result = runner.invoke(app, ["train", "--site", "test_site"])
     assert result.exit_code != 0
+
+
+def test_clean_reports_missing_site() -> None:
+    result = runner.invoke(app, ["clean", "--site", "no_such_site"])
+    assert result.exit_code == 2
+    assert "site config not found" in result.output

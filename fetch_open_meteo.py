@@ -6,13 +6,15 @@ config; any value can be overridden on the command line.
 
 Examples
 --------
-    python download_openmeteo.py --config configs/sites/kalimantan_0.14N_117.42E.yaml
-    python download_openmeteo.py --config configs/sites/kalimantan_0.14N_117.42E.yaml \
+    python fetch_open_meteo.py --config configs/sites/<site_id>.yaml
+    python fetch_open_meteo.py --config configs/sites/<site_id>.yaml \
         --start-date 2020-01-01 --end-date 2020-12-31 --models era5 --layout wide
-    python download_openmeteo.py --config <site.yaml> --dry-run     # no network
+    python fetch_open_meteo.py --config <site.yaml> --dry-run     # no network
 
+Output is git-ignored (`data/<site_id>/raw/api/`) so the repo stays slim.
 Works on Linux, Windows and macOS (pathlib, UTF-8, "\\n" line endings in every CSV).
 """
+
 from __future__ import annotations
 
 import argparse
@@ -35,7 +37,7 @@ DEFAULTS: dict = {
     "longitude": None,
     "start_date": None,  # YYYY-MM-DD
     "end_date": None,  # YYYY-MM-DD
-    "timezone": "Asia/Singapore",  # IANA name or "auto"
+    "timezone": "auto",  # IANA name or "auto" (the site config sets it; never hard-code a site)
     "models": ["era5"],
     "hourly": "ml_core",  # preset name, comma list, or YAML list
     "daily": [],  # same; empty = no daily data
@@ -81,8 +83,10 @@ def resolve_vars(spec, presets: dict, label: str) -> list[str]:
             return list(presets[spec])
         items = [s.strip() for s in spec.split(",") if s.strip()]
         if len(items) == 1:
-            print(f"NOTE: {label}: {spec!r} is not a preset; using it as a variable name "
-                  f"(presets: {sorted(presets)})")
+            print(
+                f"NOTE: {label}: {spec!r} is not a preset; using it as a variable name "
+                f"(presets: {sorted(presets)})"
+            )
         return items
     return [str(s) for s in spec]
 
@@ -95,10 +99,18 @@ def build_config(args: argparse.Namespace) -> tuple[dict, dict]:
     cfg["cache"] = {**DEFAULTS["cache"], **(file_cfg.get("cache") or {})}
 
     overrides = {
-        "site_id": args.site_id, "latitude": args.latitude, "longitude": args.longitude,
-        "start_date": args.start_date, "end_date": args.end_date, "timezone": args.timezone,
-        "models": args.models, "hourly": args.hourly, "daily": args.daily,
-        "layout": args.layout, "output_dir": args.output_dir, "chunk_days": args.chunk_days,
+        "site_id": args.site_id,
+        "latitude": args.latitude,
+        "longitude": args.longitude,
+        "start_date": args.start_date,
+        "end_date": args.end_date,
+        "timezone": args.timezone,
+        "models": args.models,
+        "hourly": args.hourly,
+        "daily": args.daily,
+        "layout": args.layout,
+        "output_dir": args.output_dir,
+        "chunk_days": args.chunk_days,
     }
     cfg.update({k: v for k, v in overrides.items() if v is not None})
     if args.overwrite:
@@ -198,9 +210,12 @@ def download(cfg: dict, variables: dict, client=None) -> tuple[dict, dict, dict]
     chunks = list(date_chunks(cfg["start_date"], cfg["end_date"], int(cfg["chunk_days"])))
     for n, (s, e) in enumerate(chunks, 1):
         params = {
-            "latitude": cfg["latitude"], "longitude": cfg["longitude"],
-            "start_date": s.isoformat(), "end_date": e.isoformat(),
-            "models": models, "timezone": cfg["timezone"],
+            "latitude": cfg["latitude"],
+            "longitude": cfg["longitude"],
+            "start_date": s.isoformat(),
+            "end_date": e.isoformat(),
+            "models": models,
+            "timezone": cfg["timezone"],
         }
         if variables["hourly"]:
             params["hourly"] = variables["hourly"]
@@ -209,17 +224,26 @@ def download(cfg: dict, variables: dict, client=None) -> tuple[dict, dict, dict]
         print(f"[{n}/{len(chunks)}] requesting {s} .. {e}")
         responses = client.weather_api(cfg["api_url"], params=params)
         if len(responses) != len(models):
-            raise RuntimeError(f"Expected {len(models)} responses (one per model), got {len(responses)}")
+            raise RuntimeError(
+                f"Expected {len(models)} responses (one per model), got {len(responses)}"
+            )
         for model, resp in zip(models, responses):  # responses follow the order of `models`
             tz = _text(resp.Timezone())
-            meta.setdefault(model, {
-                "grid_latitude": float(resp.Latitude()), "grid_longitude": float(resp.Longitude()),
-                "elevation_m": float(resp.Elevation()), "timezone": tz,
-                "timezone_abbreviation": _text(resp.TimezoneAbbreviation()),
-                "utc_offset_seconds": int(resp.UtcOffsetSeconds()),
-            })
+            meta.setdefault(
+                model,
+                {
+                    "grid_latitude": float(resp.Latitude()),
+                    "grid_longitude": float(resp.Longitude()),
+                    "elevation_m": float(resp.Elevation()),
+                    "timezone": tz,
+                    "timezone_abbreviation": _text(resp.TimezoneAbbreviation()),
+                    "utc_offset_seconds": int(resp.UtcOffsetSeconds()),
+                },
+            )
             if variables["hourly"]:
-                parts["hourly"][model].append(block_to_frame(resp.Hourly(), variables["hourly"], tz))
+                parts["hourly"][model].append(
+                    block_to_frame(resp.Hourly(), variables["hourly"], tz)
+                )
             if variables["daily"]:
                 parts["daily"][model].append(block_to_frame(resp.Daily(), variables["daily"], tz))
         if n < len(chunks):
@@ -270,13 +294,20 @@ def layout_frames(frames: dict, layout: str) -> dict:
     if layout == "per_model":
         return dict(frames)
     if layout == "long":
-        return {"long": pd.concat([df.assign(model=m) for m, df in frames.items()], ignore_index=True)
-                          .pipe(lambda d: d[["model"] + [c for c in d.columns if c != "model"]])}
+        return {
+            "long": pd.concat(
+                [df.assign(model=m) for m, df in frames.items()], ignore_index=True
+            ).pipe(lambda d: d[["model"] + [c for c in d.columns if c != "model"]])
+        }
     local = pd.concat(frames.values())[["time_utc", "time_local"]].drop_duplicates("time_utc")
     local = local.set_index("time_utc")
     wide = pd.concat(
-        [df.drop(columns="time_local").set_index("time_utc").add_suffix(f"_{m}") for m, df in frames.items()],
-        axis=1, join="outer",
+        [
+            df.drop(columns="time_local").set_index("time_utc").add_suffix(f"_{m}")
+            for m, df in frames.items()
+        ],
+        axis=1,
+        join="outer",
     ).sort_index()
     wide.insert(0, "time_local", local.reindex(wide.index)["time_local"])
     return {"wide": wide.reset_index()}
@@ -305,15 +336,21 @@ def save_all(cfg, variables, hourly, daily, meta) -> list[Path]:
                 written.append(path)
     info = {
         "site_id": cfg["site_id"],
-        "request": {k: (str(v) if isinstance(v, date) else v) for k, v in cfg.items() if k != "cache"},
-        "variables": variables, "per_model_grid_info": meta,
-        "dropped_empty_columns": dropped, "files": [str(p) for p in written],
+        "request": {
+            k: (str(v) if isinstance(v, date) else v) for k, v in cfg.items() if k != "cache"
+        },
+        "variables": variables,
+        "per_model_grid_info": meta,
+        "dropped_empty_columns": dropped,
+        "files": [str(p) for p in written],
         "downloaded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     meta_path = out_dir / f"{tag}_meta.json"
     if not meta_path.exists() or cfg["overwrite"]:
         out_dir.mkdir(parents=True, exist_ok=True)
-        meta_path.write_text(json.dumps(info, indent=2, default=str), encoding="utf-8", newline="\n")
+        meta_path.write_text(
+            json.dumps(info, indent=2, default=str), encoding="utf-8", newline="\n"
+        )
         print(f"  wrote {meta_path}")
         written.append(meta_path)
     return written
@@ -321,15 +358,22 @@ def save_all(cfg, variables, hourly, daily, meta) -> list[Path]:
 
 # --------------------------------------------------------------------------- CLI
 def parse_args(argv=None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument("--config", required=True, help="site YAML file")
-    p.add_argument("--site-id"); p.add_argument("--latitude", type=float); p.add_argument("--longitude", type=float)
-    p.add_argument("--start-date"); p.add_argument("--end-date"); p.add_argument("--timezone")
+    p.add_argument("--site-id")
+    p.add_argument("--latitude", type=float)
+    p.add_argument("--longitude", type=float)
+    p.add_argument("--start-date")
+    p.add_argument("--end-date")
+    p.add_argument("--timezone")
     p.add_argument("--models", nargs="+", help="e.g. era5 best_match ecmwf_ifs")
     p.add_argument("--hourly", help="preset name or comma-separated variables ('none' to skip)")
     p.add_argument("--daily", help="preset name or comma-separated variables ('none' to skip)")
     p.add_argument("--layout", choices=LAYOUTS)
-    p.add_argument("--output-dir"); p.add_argument("--chunk-days", type=int)
+    p.add_argument("--output-dir")
+    p.add_argument("--chunk-days", type=int)
     p.add_argument("--overwrite", action="store_true", help="replace existing CSV files")
     p.add_argument("--no-cache", action="store_true", help="disable the on-disk request cache")
     p.add_argument("--dry-run", action="store_true", help="print the plan, make no requests")
@@ -340,9 +384,15 @@ def main(argv=None, client=None) -> list[Path]:
     args = parse_args(argv)
     cfg, variables = build_config(args)
     chunks = list(date_chunks(cfg["start_date"], cfg["end_date"], int(cfg["chunk_days"])))
-    print(f"site={cfg['site_id']}  lat={cfg['latitude']} lon={cfg['longitude']}  tz={cfg['timezone']}")
-    print(f"dates={cfg['start_date']}..{cfg['end_date']}  requests={len(chunks)}  models={cfg['models']}")
-    print(f"hourly vars={len(variables['hourly'])}  daily vars={len(variables['daily'])}  layout={cfg['layout']}")
+    print(
+        f"site={cfg['site_id']}  lat={cfg['latitude']} lon={cfg['longitude']}  tz={cfg['timezone']}"
+    )
+    print(
+        f"dates={cfg['start_date']}..{cfg['end_date']}  requests={len(chunks)}  models={cfg['models']}"
+    )
+    print(
+        f"hourly vars={len(variables['hourly'])}  daily vars={len(variables['daily'])}  layout={cfg['layout']}"
+    )
     if cfg["end_date"] > date.today() - timedelta(days=5):
         print("NOTE: the newest ~5 days may be incomplete in the archive API (values can be NaN).")
     if args.dry_run:

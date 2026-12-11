@@ -4,17 +4,17 @@
 One dataset and one trained model per location. The sample CSV is the first site. For another place, download that place's data with the same schema and retrain; never mix locations in one table. Paths are per site: `data/<site_id>/raw|interim|processed`.
 
 ## 1. Sample file
-`open-meteo-0_18N117_45E29m.csv` (Open-Meteo export)
+`openmeteo_sample.csv` (Open-Meteo export; read-only)
 
 ```
 line 1:  latitude,longitude,elevation,utc_offset_seconds,timezone,timezone_abbreviation
-line 2:  0.17574692,117.449295,29.0,28800,Asia/Singapore,GMT+8
+line 2:  <latitude>,<longitude>,<elevation>,<utc_offset_seconds>,<timezone>,<abbreviation>
 line 3:  (blank)
 line 4+: time,<variable>_<source> (<unit>),...   ← data table, header on line 4
 ```
-- Parse with `pd.read_csv(path, skiprows=3)` for the table and `pd.read_csv(path, nrows=1)` for metadata.
-- Timestamps are **local time (UTC+8)**, format `YYYY-MM-DDTHH:MM`.
-- Rows: 48 hourly rows (2026-11-18 00:00 → 2026-11-19 23:00) + 3 trailing rows with **date-only** timestamps (daily aggregates). Separate them.
+- Metadata line 2 holds the site facts; read them from the file, never hard-code lat/lon/tz.
+- Timestamps are the site's **local wall-clock time** (offset in `utc_offset_seconds`), format `YYYY-MM-DDTHH:MM`.
+- Rows: 48 hourly rows (2026-11-18 00:00 → 2026-11-19 23:00) + a second (daily) header row + 2 daily rows (date-only timestamps). 505 columns per table; the daily header is column-named differently, so the parser reads each block with its own header.
 - 505 columns; ~45 fully empty; `NaN` is the missing marker.
 
 ## 2. Sources (column suffixes)
@@ -68,6 +68,12 @@ Hourly 2026-11-18 00:00 (local): T 28.4 °C, RH 78 %, dew point 24.1 °C, MSL pr
 
 ## 8. Download plan (full history)
 - Endpoint family: Open-Meteo Historical Weather API (`archive-api.open-meteo.com`), hourly variables, `timezone=UTC` recommended for downloads, `models=era5`.
-- Chunk by year, save one parquet per chunk, merge to one file per source/site.
+- Chunk by year in the request loop, then merge the chunks into one CSV per kind (`hourly`/`daily`) and layout (the current downloader does this). The T2.3 `src/` version will also write parquet to `data/interim/`.
 - Log request URL, date, API version. Re-download policy: never overwrite raw; add a new dated file.
 - Check Open-Meteo terms for non-commercial/commercial use and fair-use limits.
+
+### Current downloader (`fetch_open_meteo.py`, until T2.3 replaces it)
+- Command: `python fetch_open_meteo.py --config configs/sites/<site_id>.yaml` (site config drives dates, models, variables, layout).
+- Output is git-ignored (rule 14 keeps the repo slim): `data/<site_id>/raw/api/<site_id>_<start>_<end>_hourly_<model>.csv` plus `..._meta.json`.
+- Downloaded CSVs are **not** the sample-export format: columns are `time_utc`, `time_local`, then plain variable names (no `_<source> (<unit>)` suffix; units live in `variables.yaml`/API docs). `parse_openmeteo_csv` is for the sample export only. T2.4 `python -m cloudcast clean --site <site_id>` reads them and writes `data/<site_id>/interim/<source>_hourly.parquet` + `<source>_hourly.json` (both git-ignored).
+- `time_local` is dropped in interim: it follows historic zone offsets (some zones changed offset in the past), so UTC is the only stored truth (AGENTS.md rule 7).
