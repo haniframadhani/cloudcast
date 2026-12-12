@@ -37,12 +37,16 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human dec
   - Reusable-helper check on the full ERA5 table (2026-12-12): ACF of `cloud_cover` = 0.91 at 1 h, 0.39 at 24 h, 0.18 at 168 h; class shares clear 3.4 %, partly 7.6 %, mostly 20.9 %, overcast 68.1 %. These are descriptive statistics, not model results.
 
 ## Phase 3 — Splits, baselines, harness (M2)
-- [ ] T3.1 `split.py`: chronological train/val/test + purge gap; walk-forward folds
-  - Default: test = last 2 full years, val = 2 years before, rest = train
-- [ ] T3.2 `metrics.py`: MAE, RMSE, bias, skill scores, Brier/accuracy for classes, pinball loss, per-horizon aggregation
-- [ ] T3.3 Baselines: persistence, climatology (hour×month), diurnal-persistence (same hour yesterday)
-- [ ] T3.4 `evaluate.py`: report per horizon + slices (hour, month, season)
-- [ ] T3.5 Leakage tests: assert no feature timestamp > t0; assert forbidden columns not in feature set
+- [x] T3.1 `split.py`: chronological train/val/test + purge gap; walk-forward folds
+  - `src/cloudcast/models/split.py`: `chronological_split()` uses the last complete UTC calendar years (`test_years`/`val_years` from `configs/train.yaml`) and drops `purge_gap_h` (default 192 h = max horizon + max lag) at both boundaries; `walk_forward_folds()` yields expanding-window yearly folds (oldest first) for model selection. Timezone-aware indexes are normalised to UTC; an incomplete history raises instead of silently returning an empty split. Tests `tests/test_split.py`.
+- [x] T3.2 `metrics.py`: MAE, RMSE, bias, skill scores, Brier/accuracy for classes, pinball loss, per-horizon aggregation
+  - `src/cloudcast/utils/metrics.py`: `mae`, `rmse`, `bias`, `skill_score` (vs a baseline), class `classification_accuracy`, `multiclass_brier`, `pinball`, `empirical_coverage`, `per_horizon_report` (columns `h_1..h_24`) and `slice_report` (local hour, season, month, UTC year). NaN pairs are dropped pairwise. Tests `tests/test_metrics.py`.
+- [x] T3.3 Baselines: persistence, climatology (hour×month), diurnal-persistence (same hour yesterday)
+  - `src/cloudcast/models/baselines.py`: `persistence` reads `y(t0)`, `diurnal_persistence` reads `y(t0+h-24)` (h ≤ 24 only), `climatology` fits mean by (local hour, month) on train only; predictions clipped to 0–100. A causality guard rejects reads past `t0`. Tests `tests/test_baselines.py`.
+- [x] T3.4 `evaluate.py`: report per horizon + slices (hour, month, season)
+  - `src/cloudcast/evaluate.py` + `python -m cloudcast evaluate --site <site_id>`: builds the split, evaluates all three baselines per target on val and test, and writes `experiments/<site_id>/baselines/metrics.json` + `metrics.md` (per-horizon MAE/RMSE/bias/n and hour/season/month/year slices). **Human runs it** (AGENTS.md rule 11); no agent-side metrics. Tests `tests/test_evaluate.py` on synthetic data.
+- [x] T3.5 Leakage tests: assert no feature timestamp > t0; assert forbidden columns not in feature set
+  - `tests/test_split_leakage.py`: split and walk-forward windows keep the full purge gap, persistence reads only `y(t0)`, lag features never read after `t0`, and forbidden target-time columns (`cloud_cover*`, radiation, weather code, precipitation, `*_spread*`) are rejected by `cloudcast.utils.leakage` (also covered by `tests/test_leakage.py`).
 
 ## Phase 4 — Feature engineering & tabular models (M3)
 - [ ] T4.1 Calendar + solar features (`pvlib` or own solar position)

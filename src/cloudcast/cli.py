@@ -26,6 +26,7 @@ from cloudcast.data.download import (
     run,
 )
 from cloudcast.data.quality import build_site_report
+from cloudcast.evaluate import evaluate_site, write_evaluate_report
 from cloudcast.utils.config import (
     ConfigError,
     load_data,
@@ -237,10 +238,31 @@ def train(
 @app.command()
 def evaluate(
     site: Annotated[str, typer.Option("--site", help="Site id.")],
-    run_id: Annotated[str, typer.Option("--run", help="Run id under experiments/<site_id>/.")],
+    run_id: Annotated[
+        str | None,
+        typer.Option(
+            "--run", help="Run id under experiments/<site_id>/ (reserved for model runs)."
+        ),
+    ] = None,
 ) -> None:
-    """Evaluate a finished run against the baselines (human-run)."""
-    _pending("evaluate", "T3.4")
+    """Evaluate baselines per horizon + slice (human-run; AGENTS.md rule 11)."""
+    root = project_root()
+    try:
+        report = evaluate_site(site, root)
+    except (ConfigError, FileNotFoundError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    out_dir = root / "experiments" / site / "baselines"
+    json_path, md_path = write_evaluate_report(report, out_dir)
+    typer.echo(f"wrote {json_path}")
+    typer.echo(f"wrote {md_path}")
+    if run_id:
+        typer.secho(
+            f"note: --run {run_id!r} is reserved for model runs (Phase 4); "
+            "this run evaluated baselines only.",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
 
 
 @app.command()
