@@ -22,7 +22,6 @@ daily: []
 layout: per_model                # per_model | long | wide
 drop_empty_columns: true
 output_dir: "data/{site_id}/raw/api"
-overwrite: false                 # raw data is immutable: existing files are skipped
 
 chunk_days: 365                  # split long ranges into several requests (0 = single request)
 sleep_seconds: 0.5

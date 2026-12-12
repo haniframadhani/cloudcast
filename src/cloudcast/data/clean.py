@@ -1,6 +1,6 @@
 """Build the continuous hourly UTC training table from downloaded Open-Meteo CSVs.
 
-Input is what ``fetch_open_meteo.py`` writes (``*_hourly_<source>.csv`` with
+Input is what ``cloudcast.data.download`` writes (``*_hourly_<source>.csv`` with
 ``time_utc``/``time_local`` and plain variable names). Units are the API units:
 cloud cover and relative humidity in %, temperature/dew point in °C, pressure in
 hPa, wind in km/h, precipitation in mm, radiation in W/m², sunshine in s.
@@ -45,7 +45,7 @@ def source_csv_paths(raw_dir: Path, source: str) -> list[Path]:
     if not paths:
         raise CleanError(
             f"no '*_hourly_{source}.csv' in {raw_dir}; "
-            "run `python fetch_open_meteo.py --config configs/sites/<site_id>.yaml` first "
+            f"run `python -m cloudcast download --site <site_id>` first "
             "(AGENTS.md rule 14)"
         )
     return paths

@@ -42,7 +42,7 @@ def raw_dir(tmp_path: Path) -> Path:
 
 def test_source_csv_paths(raw_dir: Path) -> None:
     assert len(source_csv_paths(raw_dir, "era5")) == 2
-    with pytest.raises(CleanError, match="fetch_open_meteo"):
+    with pytest.raises(CleanError, match="cloudcast download"):
         source_csv_paths(raw_dir, "ecmwf_ifs")
 
 

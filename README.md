@@ -4,14 +4,14 @@ Forecast future cloud cover (total and low/mid/high layers, in %) for a point
 location from Open-Meteo hourly history. Read `AGENTS.md` first, then
 `PLANNING.md`, `TASKS.md`, `DATA_SPEC.md`, `EVALUATION.md`, `RESULT_SPEC.md`.
 
-## Status (Phase 0 scaffold)
+## Status (Phase 2 data pipeline)
 
 Done: package skeleton, typed config loaders, device/seed/logging helpers,
-leakage guard, CLI `setup-check`, tests and tooling.
+leakage guard, CLI `setup-check`, download + clean + quality report, tests and
+tooling.
 
-Not built yet: download/features/train/evaluate/export/promote/predict. Those
-CLI commands exist with their final options and stop with exit code 2. Until
-`download` is wired (TASKS.md T2.3), use `fetch_open_meteo.py` for data.
+Not built yet: features/train/evaluate/export/promote/predict. Those CLI
+commands exist with their final options and stop with exit code 2.
 
 ## Install
 
@@ -24,7 +24,8 @@ pip install -e ".[dev]"         # base + pytest + ruff
 ```
 
 Optional extras: `.[ml]` (scikit-learn, LightGBM), `.[dl]` (PyTorch),
-`.[inference]` (ONNX Runtime, safetensors). For PyTorch use the CPU wheel
+`.[inference]` (ONNX Runtime, safetensors), `.[download]` (Open-Meteo client,
+request cache and retry). For PyTorch use the CPU wheel
 (`pip install torch --index-url https://download.pytorch.org/whl/cpu`) or the
 ROCm wheel matching your installed ROCm version; pick the device only through
 `device: auto|cpu|gpu` in `configs/train.yaml`. LightGBM runs on CPU. Inference
@@ -70,9 +71,9 @@ leakage rules are in `DATA_SPEC.md` §5 and `EVALUATION.md`.
 
 ```sh
 python -m cloudcast setup-check
-python -m cloudcast download --site <site_id>          # pending (T2.3)
-python fetch_open_meteo.py --config configs/sites/<site_id>.yaml   # active downloader; output is git-ignored
+python -m cloudcast download --site <site_id>          # raw CSVs + meta, git-ignored
 python -m cloudcast clean --site <site_id>             # raw CSVs -> interim parquet + quality JSON
+python -m cloudcast quality --site <site_id>           # by-year Markdown/JSON quality report
 python -m cloudcast features --site <site_id>          # pending
 python -m cloudcast train    --site <site_id> --config configs/train.yaml --device auto
 python -m cloudcast evaluate --site <site_id> --run <run_id>
@@ -97,5 +98,5 @@ processed), `experiments/<site_id>/`, `models/<site_id>/<version>/`,
 ## Notes
 
 - Site facts (lat, lon, elevation, timezone, dates, source) live only in `configs/sites/<site_id>.yaml`. The repo ships one example config under `configs/sites/`; docs, code and tests never hard-code a location (AGENTS.md rule 8).
-- Downloaded data is git-ignored to keep the repo slim for sharing, so a fresh checkout has no training data — run `python fetch_open_meteo.py --config configs/sites/<site_id>.yaml` (one-off install: `pip install -e ".[download]"`) before any task that reads real data (AGENTS.md rule 14).
+- Downloaded data is git-ignored to keep the repo slim for sharing, so a fresh checkout has no training data — run `python -m cloudcast download --site <site_id>` (one-off install: `pip install -e ".[download]"`) before any task that reads real data (AGENTS.md rule 14).
 - To add another site, copy the example config under `configs/sites/` (see the `new-site` skill).

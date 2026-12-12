@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import yaml
 
 # Source suffixes documented in DATA_SPEC.md §2. `best_match` is the Open-Meteo
-# API name for the `archive_best_match` blend (see fetch_open_meteo.py examples).
+# API name for the `archive_best_match` blend (see `cloudcast.data.download`).
 KNOWN_SOURCES = (
     "archive_best_match",
     "best_match",
@@ -81,6 +81,25 @@ def _as_float(value: Any, key: str, path: Path) -> float:
     return number
 
 
+def _as_int(value: Any, key: str, path: Path) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{path}: {key} must be an integer, got {value!r}") from exc
+
+
+def _as_bool(value: Any, key: str, path: Path) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "yes", "1"}:
+            return True
+        if lowered in {"false", "no", "0"}:
+            return False
+    raise ConfigError(f"{path}: {key} must be a boolean, got {value!r}")
+
+
 def _as_variable_spec(value: Any) -> tuple[str, ...]:
     """Normalise a preset name, comma string, YAML list or None to a tuple."""
     if value in (None, "", "none"):
@@ -106,6 +125,15 @@ class SiteConfig:
     daily: tuple[str, ...]
     layout: str
     output_dir: str
+    # Download behaviour (data/<site_id>/raw/api is immutable; never overwritten).
+    chunk_days: int = 365
+    sleep_seconds: float = 0.5
+    drop_empty_columns: bool = True
+    retries: int = 5
+    backoff_factor: float = 0.2
+    cache_enabled: bool = True
+    cache_path: str = ".cache/openmeteo"
+    cache_expire_after: int = -1
 
     @property
     def source(self) -> str | None:
@@ -167,6 +195,22 @@ def load_site(site_id: str, root: Path | None = None) -> SiteConfig:
     if layout not in LAYOUTS:
         raise ConfigError(f"{path}: layout must be one of {LAYOUTS}, got {layout!r}")
 
+    chunk_days = _as_int(raw.get("chunk_days", 365), "chunk_days", path)
+    if chunk_days < 0:
+        raise ConfigError(f"{path}: chunk_days must be >= 0 (0 = one request), got {chunk_days}")
+    sleep_seconds = _as_float(raw.get("sleep_seconds", 0.5), "sleep_seconds", path)
+    if sleep_seconds < 0:
+        raise ConfigError(f"{path}: sleep_seconds must be >= 0, got {sleep_seconds}")
+    retries = _as_int(raw.get("retries", 5), "retries", path)
+    if retries < 0:
+        raise ConfigError(f"{path}: retries must be >= 0, got {retries}")
+    backoff_factor = _as_float(raw.get("backoff_factor", 0.2), "backoff_factor", path)
+    if backoff_factor < 0:
+        raise ConfigError(f"{path}: backoff_factor must be >= 0, got {backoff_factor}")
+    cache = raw.get("cache") or {}
+    if not isinstance(cache, dict):
+        raise ConfigError(f"{path}: cache must be a mapping, got {cache!r}")
+
     return SiteConfig(
         site_id=raw_site_id,
         latitude=latitude,
@@ -180,6 +224,16 @@ def load_site(site_id: str, root: Path | None = None) -> SiteConfig:
         daily=_as_variable_spec(raw.get("daily")),
         layout=layout,
         output_dir=str(raw.get("output_dir") or "data/{site_id}/raw/api"),
+        chunk_days=chunk_days,
+        sleep_seconds=sleep_seconds,
+        drop_empty_columns=_as_bool(
+            raw.get("drop_empty_columns", True), "drop_empty_columns", path
+        ),
+        retries=retries,
+        backoff_factor=backoff_factor,
+        cache_enabled=_as_bool(cache.get("enabled", True), "cache.enabled", path),
+        cache_path=str(cache.get("path") or ".cache/openmeteo"),
+        cache_expire_after=_as_int(cache.get("expire_after", -1), "cache.expire_after", path),
     )
 
 

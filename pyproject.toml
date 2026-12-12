@@ -23,7 +23,7 @@ dependencies = [
 ml = ["scikit-learn>=1.4", "lightgbm>=4.3"]
 dl = ["torch>=2.2"]
 inference = ["onnx>=1.16", "onnxruntime>=1.17", "safetensors>=0.4"]
-# Legacy standalone downloader (fetch_open_meteo.py). T2.3 will fold this into src/.
+# Open-Meteo downloader (cloudcast download).
 download = [
     "openmeteo-requests>=1.3",
     "requests-cache>=1.2",
@@ -50,8 +50,6 @@ markers = [
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
-# Legacy standalone downloader kept as-is until the pipeline replaces it (T2.3).
-extend-exclude = ["fetch_open_meteo.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM"]

@@ -68,12 +68,13 @@ Hourly 2026-11-18 00:00 (local): T 28.4 °C, RH 78 %, dew point 24.1 °C, MSL pr
 
 ## 8. Download plan (full history)
 - Endpoint family: Open-Meteo Historical Weather API (`archive-api.open-meteo.com`), hourly variables, `timezone=UTC` recommended for downloads, `models=era5`.
-- Chunk by year in the request loop, then merge the chunks into one CSV per kind (`hourly`/`daily`) and layout (the current downloader does this). The T2.3 `src/` version will also write parquet to `data/interim/`.
-- Log request URL, date, API version. Re-download policy: never overwrite raw; add a new dated file.
+- Chunk by year in the request loop, then merge the chunks into one CSV per kind (`hourly`/`daily`) and layout. The downloader lives in `src/cloudcast/data/download.py`; `python -m cloudcast clean --site <site_id>` turns the CSVs into parquet.
+- Log request URL, dates, variables and grid metadata in `<tag>_meta.json`. Re-download policy: never overwrite raw; existing files are skipped, add a new dated file for a new range.
 - Check Open-Meteo terms for non-commercial/commercial use and fair-use limits.
 
-### Current downloader (`fetch_open_meteo.py`, until T2.3 replaces it)
-- Command: `python fetch_open_meteo.py --config configs/sites/<site_id>.yaml` (site config drives dates, models, variables, layout).
-- Output is git-ignored (rule 14 keeps the repo slim): `data/<site_id>/raw/api/<site_id>_<start>_<end>_hourly_<model>.csv` plus `..._meta.json`.
-- Downloaded CSVs are **not** the sample-export format: columns are `time_utc`, `time_local`, then plain variable names (no `_<source> (<unit>)` suffix; units live in `variables.yaml`/API docs). `parse_openmeteo_csv` is for the sample export only. T2.4 `python -m cloudcast clean --site <site_id>` reads them and writes `data/<site_id>/interim/<source>_hourly.parquet` + `<source>_hourly.json` (both git-ignored).
+### Downloader (`cloudcast download`)
+- Command: `python -m cloudcast download --site <site_id>` (site config drives dates, models, variables, layout). Options: `--start-date`, `--end-date`, `--chunk-days`, `--no-cache`, `--dry-run`.
+- Output is git-ignored (rule 14 keeps the repo slim): `data/<site_id>/raw/api/<site_id>_<start>_<end>_hourly_<source>.csv` plus `..._meta.json`.
+- Downloaded CSVs are **not** the sample-export format: columns are `time_utc`, `time_local`, then plain variable names (no `_<source> (<unit>)` suffix; units live in `configs/variables.yaml`/API docs). `parse_openmeteo_csv` is for the sample export only. `python -m cloudcast clean --site <site_id>` reads them and writes `data/<site_id>/interim/<source>_hourly.parquet` + `<source>_hourly.json` (both git-ignored).
 - `time_local` is dropped in interim: it follows historic zone offsets (some zones changed offset in the past), so UTC is the only stored truth (AGENTS.md rule 7).
+- `python -m cloudcast quality --site <site_id>` writes `<source>_quality.md`/`.json` next to the interim parquet (missingness by year, range checks, source consistency, cloud-cover distribution).

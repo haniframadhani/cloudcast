@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.metadata
 import platform
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -18,7 +19,20 @@ import typer
 
 from cloudcast import __version__
 from cloudcast.data.clean import CleanError, build_table, write_interim
-from cloudcast.utils.config import ConfigError, load_data, load_site, load_train, project_root
+from cloudcast.data.download import (
+    DownloadError,
+    data_source_warning,
+    plan_download,
+    run,
+)
+from cloudcast.data.quality import build_site_report
+from cloudcast.utils.config import (
+    ConfigError,
+    load_data,
+    load_site,
+    load_train,
+    project_root,
+)
 from cloudcast.utils.device import DeviceError, get_device
 
 app = typer.Typer(
@@ -89,9 +103,72 @@ def _pending(command: str, task: str) -> None:
 @app.command()
 def download(
     site: Annotated[str, typer.Option("--site", help="Site id, e.g. the site config stem.")],
+    start_date: Annotated[
+        date | None, typer.Option("--start-date", help="Override start date (YYYY-MM-DD).")
+    ] = None,
+    end_date: Annotated[
+        date | None, typer.Option("--end-date", help="Override end date (YYYY-MM-DD).")
+    ] = None,
+    chunk_days: Annotated[
+        int | None, typer.Option("--chunk-days", help="Request size in days (0 = one request).")
+    ] = None,
+    no_cache: Annotated[
+        bool, typer.Option("--no-cache", help="Disable the on-disk request cache.")
+    ] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print the request plan; make no requests.")
+    ] = False,
 ) -> None:
     """Download Open-Meteo history for one site (raw data is never overwritten)."""
-    _pending("download", "T2.3")
+    root = project_root()
+    try:
+        plan = plan_download(
+            site,
+            root,
+            start_date=start_date,
+            end_date=end_date,
+            chunk_days=chunk_days,
+            no_cache=no_cache,
+        )
+        data_cfg = load_data(root)
+    except (ConfigError, DownloadError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+
+    site_cfg = plan.site
+    typer.echo(
+        f"site={site_cfg.site_id}  lat={site_cfg.latitude} lon={site_cfg.longitude}  "
+        f"tz={site_cfg.timezone}"
+    )
+    typer.echo(
+        f"dates={plan.start_date}..{plan.end_date}  requests={len(plan.requests)}  "
+        f"models={list(site_cfg.models)}"
+    )
+    typer.echo(
+        f"hourly vars={len(plan.hourly)}  daily vars={len(plan.daily)}  layout={site_cfg.layout}"
+    )
+    warning = data_source_warning(site_cfg, data_cfg)
+    if warning:
+        typer.secho(f"warning: {warning}", fg=typer.colors.YELLOW, err=True)
+    if plan.end_date > date.today() - timedelta(days=5):
+        typer.secho(
+            "note: the newest ~5 days may be incomplete in the archive API (values can be NaN).",
+            fg=typer.colors.YELLOW,
+        )
+    typer.echo(f"output dir: {plan.out_dir}")
+    if dry_run:
+        typer.echo("dry run: no requests made")
+        return
+
+    try:
+        written = run(plan)
+    except DownloadError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    if written:
+        typer.echo(f"wrote {len(written)} file(s)")
+    else:
+        typer.echo("nothing new: every file already exists (raw data is immutable)")
 
 
 @app.command()
@@ -115,6 +192,27 @@ def clean(
         f"{report['rows']} rows, {report['columns']} columns, "
         f"{report['missing_hours']} missing hours, "
         f"{len(report['missing_by_column'])} columns with NaN"
+    )
+
+
+@app.command()
+def quality(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+) -> None:
+    """Write the by-year data-quality report from the interim parquet (no model involved)."""
+    root = project_root()
+    try:
+        report, path = build_site_report(site, root)
+    except (ConfigError, FileNotFoundError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+
+    index = report["time_index"]
+    typer.echo(f"wrote {path}")
+    typer.echo(
+        f"{report['source']}: {index['rows']} rows, {index['missing_hours']} missing hours, "
+        f"{len(report['missing_by_column'])} columns with NaN, "
+        f"{sum(stats['count'] for stats in report['cloud'].values())} cloud values"
     )
 
 

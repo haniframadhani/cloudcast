@@ -29,7 +29,7 @@ Start small (2-day sample CSV), scale to all available history.
     Still allowed: reading/editing files, linting, type-checking, `--dry-run` options, dataset/schema/feature-shape checks that do not touch a model, and unit tests that use stubs/mocks instead of real training or inference. Tests that really train or predict must carry `@pytest.mark.needs_run`, are **excluded by default** (`addopts = -m "not needs_run"`), and are run only by the human or CI. Data download is not covered by this rule unless the human says otherwise. If a task seems to require running training or inference to proceed, stop and ask the human.
 12. **Ask the human** when a decision is marked `DECISION` in `PLANNING.md` and not yet resolved, or when a change would alter the target, split, or metrics.
 13. **Machine facts are local, not project facts.** Hardware, OS, GPU/ROCm version, resolved device and installed packages describe one machine, not the project. Record them only in the git-ignored `LOCAL_ENVIRONMENT.md` (create it if missing; never commit it). Never put them in `README.md`, other docs, `configs/`, `src/`, or tests, and never let a default or a test depend on them. Read `LOCAL_ENVIRONMENT.md` only as a hint for the current machine and confirm with `python -m cloudcast setup-check`; never assume it applies to another machine. If a CI runner or a new machine differs, that is expected — record its facts in its own `LOCAL_ENVIRONMENT.md`.
-14. **Fetch the data if it does not exist.** Downloaded data is git-ignored so the repo stays slim for sharing, so a fresh checkout has no training data. Before any task that reads real data, check `data/<site_id>/raw/api/`; if it is missing or empty, run `python fetch_open_meteo.py --config configs/sites/<site_id>.yaml` (one-off install: `pip install -e ".[download]"`). The downloader skips files that already exist and never overwrites raw data (rule 6). Agents may download data (rule 11 does not cover downloads); if the API is unreachable, stop and tell the human instead of faking data.
+14. **Fetch the data if it does not exist.** Downloaded data is git-ignored so the repo stays slim for sharing, so a fresh checkout has no training data. Before any task that reads real data, check `data/<site_id>/raw/api/`; if it is missing or empty, run `python -m cloudcast download --site <site_id>` (one-off install: `pip install -e ".[download]"`). The downloader skips files that already exist and never overwrites raw data (rule 6). Agents may download data (rule 11 does not cover downloads); if the API is unreachable, stop and tell the human instead of faking data.
 
 ## 3. Repository layout (target)
 ```
@@ -78,10 +78,9 @@ cloud-forecast/
 > Agents: `train`, `evaluate`, `export` and `predict` below are **for the human to run** (golden rule 11). Do not execute them.
 ```
 python -m cloudcast setup-check                  # OS, Python, torch build, device (cpu/gpu), onnxruntime, lightgbm
-python -m cloudcast download --site <site_id>    # Open-Meteo data for that site
-# (until T2.3 wires `cloudcast download`, the active downloader is:)
-python fetch_open_meteo.py --config configs/sites/<site_id>.yaml   # git-ignored output -> data/<site_id>/raw/api/
+python -m cloudcast download --site <site_id>    # Open-Meteo data for that site (raw <site_id>/raw/api/, git-ignored)
 python -m cloudcast clean    --site <site_id>    # raw CSVs -> data/<site_id>/interim/<source>_hourly.parquet + json report
+python -m cloudcast quality  --site <site_id>    # by-year Markdown/JSON data-quality report
 python -m cloudcast features --site <site_id>
 python -m cloudcast train    --site <site_id> --config configs/lgbm_baseline.yaml --device auto
 python -m cloudcast evaluate --site <site_id> --run <run_id>

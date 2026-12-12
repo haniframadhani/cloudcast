@@ -52,6 +52,37 @@ def test_source_is_none_when_download_mixes_models(repo: Path) -> None:
     assert load_site("test_site", repo).source is None
 
 
+def test_load_site_download_defaults(repo: Path) -> None:
+    site = load_site("test_site", repo)
+    assert site.chunk_days == 365
+    assert site.sleep_seconds == 0.5
+    assert site.drop_empty_columns is True
+    assert (site.retries, site.backoff_factor) == (5, 0.2)
+    assert site.cache_enabled is True
+    assert site.cache_path == ".cache/openmeteo"
+    assert site.cache_expire_after == -1
+
+
+def test_load_site_parses_download_options(repo: Path) -> None:
+    data = dict(
+        VALID_SITE,
+        chunk_days=30,
+        sleep_seconds=0,
+        drop_empty_columns="false",
+        retries=2,
+        backoff_factor=0.1,
+        cache={"enabled": "no", "path": "cache/om", "expire_after": 60},
+    )
+    write_yaml(repo / "configs" / "sites" / "test_site.yaml", data)
+    site = load_site("test_site", repo)
+    assert site.chunk_days == 30
+    assert site.drop_empty_columns is False
+    assert (site.retries, site.backoff_factor) == (2, 0.1)
+    assert site.cache_enabled is False
+    assert site.cache_path == "cache/om"
+    assert site.cache_expire_after == 60
+
+
 def test_unknown_site_lists_available(repo: Path) -> None:
     with pytest.raises(ConfigError, match=r"available: \['test_site'\]"):
         load_site("nope", repo)
