@@ -28,17 +28,34 @@ def test_setup_check_reports_environment() -> None:
 def test_help_lists_documented_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for command in ("setup-check", "download", "clean", "train", "evaluate", "export", "predict"):
+    for command in (
+        "setup-check",
+        "download",
+        "clean",
+        "features",
+        "train",
+        "ablate",
+        "evaluate",
+        "export",
+        "predict",
+    ):
         assert command in result.output
 
 
-def test_train_stops_with_pending_message() -> None:
+def test_train_stops_cleanly_for_missing_site() -> None:
+    """Missing site/config is rejected before any model code is touched."""
     result = runner.invoke(
         app,
-        ["train", "--site", "test_site", "--config", "configs/train.yaml", "--device", "cpu"],
+        ["train", "--site", "no_such_site", "--config", "configs/lgbm_baseline.yaml"],
     )
     assert result.exit_code == 2
-    assert "not implemented yet" in result.output
+    assert "site config not found" in result.output
+
+
+def test_features_stops_cleanly_for_missing_site() -> None:
+    result = runner.invoke(app, ["features", "--site", "no_such_site"])
+    assert result.exit_code == 2
+    assert "site config not found" in result.output
 
 
 def test_train_requires_a_config_option() -> None:

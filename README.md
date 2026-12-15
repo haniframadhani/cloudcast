@@ -4,14 +4,20 @@ Forecast future cloud cover (total and low/mid/high layers, in %) for a point
 location from Open-Meteo hourly history. Read `AGENTS.md` first, then
 `PLANNING.md`, `TASKS.md`, `DATA_SPEC.md`, `EVALUATION.md`, `RESULT_SPEC.md`.
 
-## Status (Phase 2 data pipeline)
+## Status (Phase 4 done — Phase 5 next)
 
 Done: package skeleton, typed config loaders, device/seed/logging helpers,
-leakage guard, CLI `setup-check`, download + clean + quality report, tests and
-tooling.
+leakage guard, CLI `setup-check`, download + clean + quality report, calendar +
+solar + lag/rolling features, the direct multi-horizon dataset, Ridge and
+LightGBM per-horizon training with native bundles, baseline comparison,
+ablations and experiment logging, tests and tooling. Phase 4 results and the
+handoff summary are in `TASKS.md` ("Current state").
 
-Not built yet: features/train/evaluate/export/promote/predict. Those CLI
-commands exist with their final options and stop with exit code 2.
+Next: Phase 5 deep learning, starting at T5.1 in `TASKS.md`.
+
+Not built yet: deep-learning models and the packaging commands
+(`export`/`promote`/`list-models`/`predict`). Those CLI commands exist with
+their final options and stop with exit code 2.
 
 ## Install
 
@@ -23,7 +29,8 @@ python -m venv .venv
 pip install -e ".[dev]"         # base + pytest + ruff
 ```
 
-Optional extras: `.[ml]` (scikit-learn, LightGBM), `.[dl]` (PyTorch),
+Optional extras: `.[ml]` (scikit-learn, LightGBM), `.[explain]` (SHAP),
+`.[dl]` (PyTorch),
 `.[inference]` (ONNX Runtime, safetensors), `.[download]` (Open-Meteo client,
 request cache and retry). For PyTorch use the CPU wheel
 (`pip install torch --index-url https://download.pytorch.org/whl/cpu`) or the
@@ -60,9 +67,19 @@ in the git-ignored `LOCAL_ENVIRONMENT.md`, not in this README (AGENTS.md rule
 - `configs/data.yaml` — single training source, hourly preset, per-site paths.
 - `configs/variables.yaml` — Open-Meteo variable presets (`ml_core`,
   `cloud_only`, `full_hourly`, `cloud_daily`, `full_daily`).
-- `configs/features.yaml` — targets, horizons, lags, rolling windows. The split
-  purge gap is derived as `max(horizons) + max(lags)` (192 h).
+- `configs/features.yaml` — targets, horizons, lags, rolling windows, rolling
+  stats, exogenous lags and feature groups. The split purge gap is derived as
+  `max(horizons) + max(lags)` (192 h).
 - `configs/train.yaml` — seed, requested device, validation/test years.
+- `configs/ridge_baseline.yaml`, `configs/lgbm_baseline.yaml` — one model run
+  each (targets, params, search grid, early stopping, optional SHAP rows).
+- `configs/lgbm_l2.yaml` (squared-error loss), `configs/lgbm_all_targets.yaml`
+  (`targets: []`, all cloud layers) and `configs/lgbm_search*.yaml`
+  (validation-only random search; the `_long` variant raises the round cap to
+  3000) — follow-up runs on the same features and split.
+- `configs/lgbm_calibrated.yaml` — L1 with `calibrate_bias: true`: a per-horizon
+  validation bias offset is stored in the bundle and subtracted at predict time
+  (test is never used to fit it).
 
 Site facts, units and source suffixes are documented in `DATA_SPEC.md`; the
 leakage rules are in `DATA_SPEC.md` §5 and `EVALUATION.md`.
@@ -74,9 +91,10 @@ python -m cloudcast setup-check
 python -m cloudcast download --site <site_id>          # raw CSVs + meta, git-ignored
 python -m cloudcast clean --site <site_id>             # raw CSVs -> interim parquet + quality JSON
 python -m cloudcast quality --site <site_id>           # by-year Markdown/JSON quality report
-python -m cloudcast features --site <site_id>          # pending
-python -m cloudcast train    --site <site_id> --config configs/train.yaml --device auto
-python -m cloudcast evaluate --site <site_id> --run <run_id>
+python -m cloudcast features --site <site_id>          # -> data/<site_id>/processed/features_<source>.parquet
+python -m cloudcast train    --site <site_id> --config configs/lgbm_baseline.yaml --device auto
+python -m cloudcast evaluate --site <site_id> --run <run_id>      # comparison vs baselines
+python -m cloudcast ablate   --site <site_id> --config configs/lgbm_baseline.yaml   # validation only
 python -m cloudcast export   --site <site_id> --run <run_id>
 python -m cloudcast promote  --site <site_id> --version <version>
 python -m cloudcast list-models --site <site_id>

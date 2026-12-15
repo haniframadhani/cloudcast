@@ -1,0 +1,27 @@
+# LightGBM with squared-error loss (T4.5 follow-up, bias/RMSE check).
+# Same features and split as configs/lgbm_baseline.yaml; only the objective
+# changes, so MAE/bias/RMSE are directly comparable to that run.
+# Human-run: python -m cloudcast train --site <site_id> --config configs/lgbm_l2.yaml
+model: lightgbm
+targets: [cloud_cover]
+multi_horizon: per_horizon
+params:
+  objective: regression            # L2; median-like L1 is in lgbm_baseline.yaml
+  metric: l2
+  learning_rate: 0.05
+  num_leaves: 31
+  min_data_in_leaf: 100
+  feature_fraction: 0.8
+  bagging_fraction: 0.8
+  bagging_freq: 1
+  lambda_l2: 1.0
+  num_threads: 4
+  deterministic: true
+  force_col_wise: true
+num_boost_round: 1200
+early_stopping_rounds: 100
+max_train_rows: null
+importance_type: gain
+shap_max_rows: null
+seed: 0
+feature_groups: {}

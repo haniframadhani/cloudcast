@@ -30,6 +30,20 @@ KNOWN_SOURCES = (
 TARGETS = ("cloud_cover", "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high")
 LAYOUTS = ("per_model", "long", "wide")
 DEVICES = ("auto", "cpu", "gpu")
+MODELS = ("ridge", "lightgbm")
+MULTI_HORIZON_MODES = ("per_horizon", "long")
+FEATURE_GROUPS = (
+    "cloud_history",
+    "thermo",
+    "pressure",
+    "wind",
+    "moisture",
+    "precip",
+    "radiation",
+    "calendar",
+    "solar",
+)
+ROLLING_STATS = ("mean", "std", "min", "max")
 
 
 class ConfigError(ValueError):
@@ -281,17 +295,25 @@ def load_data(root: Path | None = None) -> DataConfig:
 
 @dataclass(frozen=True)
 class FeaturesConfig:
-    """Feature horizons, lags and rolling windows (all in hours)."""
+    """Feature horizons, lags, rolling windows and feature groups.
+
+    ``rolling_stats`` and ``exogenous_lags_h`` are validated against known
+    values; ``feature_groups`` maps each group name to ``True``/``False``.
+    """
 
     targets: tuple[str, ...]
     horizons_h: tuple[int, ...]
     lags_h: tuple[int, ...]
     rolling_windows_h: tuple[int, ...]
+    rolling_stats: tuple[str, ...]
+    exogenous_lags_h: tuple[int, ...]
+    feature_groups: dict[str, bool]
 
     @property
     def purge_gap_h(self) -> int:
         """Minimum split gap: max horizon + max lag (AGENTS.md rule 2)."""
-        return max(self.horizons_h) + max(self.lags_h)
+        extra = max(self.exogenous_lags_h) if self.exogenous_lags_h else 0
+        return max(max(self.horizons_h) + max(self.lags_h), max(self.horizons_h) + extra)
 
 
 def _as_positive_ints(value: Any, key: str, path: Path) -> tuple[int, ...]:
@@ -304,6 +326,51 @@ def _as_positive_ints(value: Any, key: str, path: Path) -> tuple[int, ...]:
     if min(items) < 1:
         raise ConfigError(f"{path}: {key} must be >= 1 hour, got {items}")
     return items
+
+
+def _as_non_negative_ints(value: Any, key: str, path: Path) -> tuple[int, ...]:
+    if value in (None, ""):
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise ConfigError(f"{path}: {key} must be a list of non-negative integers")
+    try:
+        items = tuple(int(item) for item in value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{path}: {key} must contain integers, got {value!r}") from exc
+    if min(items, default=0) < 1:
+        raise ConfigError(f"{path}: {key} must be >= 1 hour, got {items}")
+    return items
+
+
+def _as_stats(value: Any, path: Path) -> tuple[str, ...]:
+    if value in (None, ""):
+        return ("mean", "std")
+    if isinstance(value, str):
+        stats = tuple(part.strip() for part in value.split(",") if part.strip())
+    elif isinstance(value, (list, tuple)):
+        stats = tuple(str(item).strip() for item in value)
+    else:
+        raise ConfigError(f"{path}: rolling_stats must be a list, got {value!r}")
+    unknown = sorted(set(stats) - set(ROLLING_STATS))
+    if not stats or unknown:
+        raise ConfigError(f"{path}: rolling_stats must be a subset of {list(ROLLING_STATS)}")
+    return stats
+
+
+def _as_feature_groups(value: Any, path: Path) -> dict[str, bool]:
+    groups = {name: True for name in FEATURE_GROUPS}
+    if value in (None, ""):
+        return groups
+    if not isinstance(value, dict):
+        raise ConfigError(f"{path}: feature_groups must be a mapping, got {value!r}")
+    unknown = sorted(set(value) - set(FEATURE_GROUPS))
+    if unknown:
+        raise ConfigError(
+            f"{path}: unknown feature group(s) {unknown}; allowed: {list(FEATURE_GROUPS)}"
+        )
+    for name, enabled in value.items():
+        groups[name] = _as_bool(enabled, f"feature_groups.{name}", path)
+    return groups
 
 
 def load_features(root: Path | None = None) -> FeaturesConfig:
@@ -324,6 +391,11 @@ def load_features(root: Path | None = None) -> FeaturesConfig:
         rolling_windows_h=_as_positive_ints(
             raw.get("rolling_windows_h"), "rolling_windows_h", path
         ),
+        rolling_stats=_as_stats(raw.get("rolling_stats"), path),
+        exogenous_lags_h=_as_non_negative_ints(
+            raw.get("exogenous_lags_h"), "exogenous_lags_h", path
+        ),
+        feature_groups=_as_feature_groups(raw.get("feature_groups"), path),
     )
 
 
@@ -363,3 +435,121 @@ def load_train(root: Path | None = None) -> TrainConfig:
         raise ConfigError(f"{path}: val_years and test_years must be >= 1")
 
     return TrainConfig(seed=seed, device=device, val_years=val_years, test_years=test_years)
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """One tabular model run (TASKS.md T4.4/T4.5).
+
+    ``targets`` empty means every target from ``configs/features.yaml``. The
+    ``feature_groups`` mapping overrides the feature config for ablations.
+    """
+
+    model: str
+    targets: tuple[str, ...]
+    multi_horizon: str
+    alpha: float
+    params: dict[str, Any]
+    num_boost_round: int
+    early_stopping_rounds: int
+    search: dict[str, Any]
+    feature_groups: dict[str, bool]
+    max_train_rows: int | None
+    importance_type: str
+    seed: int | None
+    shap_max_rows: int | None = None
+    calibrate_bias: bool = False
+
+
+def _as_int_or_none(value: Any, key: str, path: Path) -> int | None:
+    if value in (None, ""):
+        return None
+    number = _as_int(value, key, path)
+    if number < 1:
+        raise ConfigError(f"{path}: {key} must be >= 1 or null, got {number}")
+    return number
+
+
+def load_model_config(path: Path, root: Path | None = None) -> ModelConfig:
+    """Load and validate a model run config (``configs/*_baseline.yaml``)."""
+    base = Path(root) if root is not None else project_root()
+    path = Path(path)
+    if not path.is_absolute():
+        path = base / path
+    raw = load_yaml(path)
+
+    model = str(raw.get("model") or "").strip()
+    if model not in MODELS:
+        raise ConfigError(f"{path}: model must be one of {list(MODELS)}, got {model!r}")
+
+    targets = tuple(str(t).strip() for t in raw.get("targets") or ())
+    unknown = sorted(set(targets) - set(TARGETS))
+    if unknown:
+        raise ConfigError(f"{path}: targets must be a subset of {list(TARGETS)}, got {targets}")
+
+    multi_horizon = str(raw.get("multi_horizon") or "per_horizon")
+    if multi_horizon not in MULTI_HORIZON_MODES:
+        raise ConfigError(
+            f"{path}: multi_horizon must be one of {list(MULTI_HORIZON_MODES)}, "
+            f"got {multi_horizon!r}"
+        )
+
+    alpha = _as_float(raw.get("alpha", 10.0), "alpha", path)
+    if alpha < 0:
+        raise ConfigError(f"{path}: alpha must be >= 0, got {alpha}")
+
+    params = raw.get("params") or {}
+    if not isinstance(params, dict):
+        raise ConfigError(f"{path}: params must be a mapping, got {params!r}")
+
+    num_boost_round = _as_int(raw.get("num_boost_round", 1000), "num_boost_round", path)
+    early_stopping_rounds = _as_int(
+        raw.get("early_stopping_rounds", 100), "early_stopping_rounds", path
+    )
+    if num_boost_round < 1 or early_stopping_rounds < 1:
+        raise ConfigError(f"{path}: num_boost_round and early_stopping_rounds must be >= 1")
+
+    search = raw.get("search") or {}
+    if not isinstance(search, dict):
+        raise ConfigError(f"{path}: search must be a mapping, got {search!r}")
+    if search:
+        search = dict(search)
+        search["enabled"] = _as_bool(search.get("enabled", False), "search.enabled", path)
+        search["n_trials"] = _as_int(search.get("n_trials", 8), "search.n_trials", path)
+        if search["n_trials"] < 1:
+            raise ConfigError(f"{path}: search.n_trials must be >= 1")
+        horizons = search.get("horizons_h") or [1, 6, 24]
+        search["horizons_h"] = list(_as_positive_ints(horizons, "search.horizons_h", path))
+        grid = search.get("param_grid") or {}
+        if not isinstance(grid, dict):
+            raise ConfigError(f"{path}: search.param_grid must be a mapping")
+        for key, values in grid.items():
+            if not isinstance(values, list) or not values:
+                raise ConfigError(f"{path}: search.param_grid.{key} must be a non-empty list")
+        search["param_grid"] = {str(key): list(values) for key, values in grid.items()}
+
+    feature_groups = _as_feature_groups(raw.get("feature_groups"), path)
+
+    importance = str(raw.get("importance_type") or "gain")
+    if importance not in ("gain", "split"):
+        raise ConfigError(f"{path}: importance_type must be 'gain' or 'split'")
+
+    seed_value = raw.get("seed")
+    seed = None if seed_value is None else _as_int(seed_value, "seed", path)
+
+    return ModelConfig(
+        model=model,
+        targets=targets,
+        multi_horizon=multi_horizon,
+        alpha=alpha,
+        params=params,
+        num_boost_round=num_boost_round,
+        early_stopping_rounds=early_stopping_rounds,
+        search=search,
+        feature_groups=feature_groups,
+        max_train_rows=_as_int_or_none(raw.get("max_train_rows"), "max_train_rows", path),
+        importance_type=importance,
+        seed=seed,
+        shap_max_rows=_as_int_or_none(raw.get("shap_max_rows"), "shap_max_rows", path),
+        calibrate_bias=_as_bool(raw.get("calibrate_bias", False), "calibrate_bias", path),
+    )

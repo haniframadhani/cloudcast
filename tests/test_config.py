@@ -10,6 +10,7 @@ from cloudcast.utils.config import (
     ConfigError,
     load_data,
     load_features,
+    load_model_config,
     load_site,
     load_train,
     project_root,
@@ -161,6 +162,65 @@ def test_load_data_requires_preset_file(repo: Path) -> None:
     )
     with pytest.raises(ConfigError, match="presets file"):
         load_data(repo)
+
+
+def test_load_model_config_parses_optional_shap_rows(repo: Path) -> None:
+    write_yaml(
+        repo / "configs" / "lgbm_test.yaml",
+        {
+            "model": "lightgbm",
+            "targets": ["cloud_cover"],
+            "params": {"num_leaves": 15},
+            "importance_type": "split",
+            "shap_max_rows": 500,
+            "seed": 1,
+        },
+    )
+    model = load_model_config("configs/lgbm_test.yaml", repo)
+    assert model.model == "lightgbm"
+    assert model.shap_max_rows == 500
+    assert model.importance_type == "split"
+    assert model.max_train_rows is None
+
+
+def test_load_model_config_rejects_bad_shap_rows(repo: Path) -> None:
+    write_yaml(
+        repo / "configs" / "lgbm_test.yaml",
+        {"model": "lightgbm", "targets": ["cloud_cover"], "shap_max_rows": 0},
+    )
+    with pytest.raises(ConfigError, match="shap_max_rows"):
+        load_model_config("configs/lgbm_test.yaml", repo)
+
+
+def test_load_model_config_parses_calibrate_bias(repo: Path) -> None:
+    write_yaml(
+        repo / "configs" / "lgbm_test.yaml",
+        {"model": "lightgbm", "targets": ["cloud_cover"], "calibrate_bias": "yes"},
+    )
+    assert load_model_config("configs/lgbm_test.yaml", repo).calibrate_bias is True
+    write_yaml(
+        repo / "configs" / "lgbm_test.yaml",
+        {"model": "lightgbm", "targets": ["cloud_cover"]},
+    )
+    assert load_model_config("configs/lgbm_test.yaml", repo).calibrate_bias is False
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "ridge_baseline.yaml",
+        "lgbm_baseline.yaml",
+        "lgbm_l2.yaml",
+        "lgbm_all_targets.yaml",
+        "lgbm_search.yaml",
+        "lgbm_search_long.yaml",
+        "lgbm_calibrated.yaml",
+    ],
+)
+def test_shipped_model_configs_load(name: str) -> None:
+    model = load_model_config(Path("configs") / name, project_root())
+    assert model.model in ("ridge", "lightgbm")
+    assert model.multi_horizon == "per_horizon"
 
 
 def test_load_train_defaults(repo: Path) -> None:

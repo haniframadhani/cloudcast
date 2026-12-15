@@ -1,0 +1,9 @@
+# Ridge reference model on the same causal features (TASKS.md T4.4).
+# Human-run: python -m cloudcast train --site <site_id> --config configs/ridge_baseline.yaml
+model: ridge
+targets: [cloud_cover]
+multi_horizon: per_horizon
+alpha: 10.0
+max_train_rows: 400000              # deterministic subsample per horizon for speed
+seed: 0
+feature_groups: {}

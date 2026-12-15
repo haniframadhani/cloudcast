@@ -49,10 +49,13 @@ Local hour of day · month / season · low (<20 %) vs high (>80 %) cloud regimes
 ```
 config.yaml        # full resolved config
 git_hash.txt
-metrics.json       # per horizon + slices
+metrics.json       # per horizon + slices + feature importance (+ optional SHAP)
+metrics.md         # short human-readable summary
 predictions.parquet
-plots/
-notes.md           # hypothesis, result, next step
+notes.md           # hypothesis, next step
+plots/             # optional
+comparison.json    # written by `evaluate --run` (skill vs baselines)
+comparison.md
 ```
 
 ## 9. Acceptance thresholds (initial, revise after EDA)

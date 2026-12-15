@@ -1,0 +1,27 @@
+# LightGBM on every target from configs/features.yaml (total + low/mid/high).
+# `targets: []` means "all configured targets". One model per (target, horizon),
+# so this is 4x the work of configs/lgbm_baseline.yaml and writes 4x the bundles.
+# Human-run: python -m cloudcast train --site <site_id> --config configs/lgbm_all_targets.yaml
+model: lightgbm
+targets: []
+multi_horizon: per_horizon
+params:
+  objective: regression_l1
+  metric: l1
+  learning_rate: 0.05
+  num_leaves: 31
+  min_data_in_leaf: 100
+  feature_fraction: 0.8
+  bagging_fraction: 0.8
+  bagging_freq: 1
+  lambda_l2: 1.0
+  num_threads: 4
+  deterministic: true
+  force_col_wise: true
+num_boost_round: 1200
+early_stopping_rounds: 100
+max_train_rows: null
+importance_type: gain
+shap_max_rows: null
+seed: 0
+feature_groups: {}

@@ -1,0 +1,36 @@
+# LightGBM with the optional random search on validation only (T4.5).
+# The test split is never read by the search; the chosen params are then used
+# for every horizon and the test split is scored once, as in the baseline run.
+# Human-run: python -m cloudcast train --site <site_id> --config configs/lgbm_search.yaml
+model: lightgbm
+targets: [cloud_cover]
+multi_horizon: per_horizon
+params:
+  objective: regression_l1
+  metric: l1
+  learning_rate: 0.05
+  num_leaves: 31
+  min_data_in_leaf: 100
+  feature_fraction: 0.8
+  bagging_fraction: 0.8
+  bagging_freq: 1
+  lambda_l2: 1.0
+  num_threads: 4
+  deterministic: true
+  force_col_wise: true
+num_boost_round: 1200
+early_stopping_rounds: 100
+max_train_rows: null
+importance_type: gain
+shap_max_rows: null
+seed: 0
+search:
+  enabled: true
+  n_trials: 6                     # 6 trials x 3 horizons x 1200 rounds
+  horizons_h: [1, 6, 24]
+  param_grid:
+    learning_rate: [0.03, 0.05]
+    num_leaves: [15, 31]
+    min_data_in_leaf: [50, 100, 200]
+    feature_fraction: [0.7, 0.9]
+feature_groups: {}

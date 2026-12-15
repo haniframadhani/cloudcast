@@ -18,6 +18,7 @@ from typing import Annotated
 import typer
 
 from cloudcast import __version__
+from cloudcast.compare import ComparisonError, compare_run
 from cloudcast.data.clean import CleanError, build_table, write_interim
 from cloudcast.data.download import (
     DownloadError,
@@ -27,6 +28,9 @@ from cloudcast.data.download import (
 )
 from cloudcast.data.quality import build_site_report
 from cloudcast.evaluate import evaluate_site, write_evaluate_report
+from cloudcast.features.build import FeaturesError, build_site_features
+from cloudcast.models.dependencies import MissingDependencyError
+from cloudcast.train import run_ablations, run_training
 from cloudcast.utils.config import (
     ConfigError,
     load_data,
@@ -222,17 +226,72 @@ def features(
     site: Annotated[str, typer.Option("--site", help="Site id, e.g. the site config stem.")],
 ) -> None:
     """Build model-ready features from one site's interim data."""
-    _pending("features", "T4.1-T4.3")
+    root = project_root()
+    try:
+        frame, report, path = build_site_features(site, root)
+    except (ConfigError, FeaturesError, FileNotFoundError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"wrote {path}")
+    typer.echo(
+        f"{report['rows']} rows, {report['feature_count']} features, "
+        f"offset {report['fixed_utc_offset_hours']:+.1f} h; "
+        f"groups {report['feature_groups']}"
+    )
 
 
 @app.command()
 def train(
     site: Annotated[str, typer.Option("--site", help="Site id.")],
-    config: Annotated[Path, typer.Option("--config", help="Run config YAML.")],
+    config: Annotated[Path, typer.Option("--config", help="Model run config YAML.")],
     device: Annotated[str, typer.Option("--device", help="auto | cpu | gpu.")] = "auto",
 ) -> None:
-    """Train a model for one site (human-run; AGENTS.md rule 11)."""
-    _pending("train", "T4.5")
+    """Train a tabular model for one site (human-run; AGENTS.md rule 11)."""
+    root = project_root()
+    try:
+        metrics = run_training(site, config, root, device=device)
+    except (
+        ConfigError,
+        FeaturesError,
+        FileNotFoundError,
+        DeviceError,
+        MissingDependencyError,
+    ) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"wrote {metrics['run_dir']}")
+    for target, block in metrics["target_metrics"].items():
+        test = block.get("test", {}).get("overall")
+        if test:
+            typer.echo(
+                f"{target}: test MAE {test['mae']:.3f}, RMSE {test['rmse']:.3f}, "
+                f"bias {test['bias']:+.3f} (n={test['n']})"
+            )
+
+
+@app.command()
+def ablate(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+    config: Annotated[Path, typer.Option("--config", help="Model run config YAML.")],
+    groups: Annotated[
+        str | None,
+        typer.Option(
+            "--groups",
+            help="Comma list of feature groups to drop; default drops each group in turn.",
+        ),
+    ] = None,
+) -> None:
+    """Feature-group ablations on validation only (human-run; T4.6)."""
+    root = project_root()
+    selected = tuple(part.strip() for part in (groups or "").split(",") if part.strip()) or None
+    try:
+        payload = run_ablations(site, config, root, groups=selected)
+    except (ConfigError, FeaturesError, FileNotFoundError, MissingDependencyError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"wrote {payload['run_dir']}")
+    for row in payload["variants"]:
+        typer.echo(f"{row['variant']}: val MAE {row['mean_val_mae']:.3f}")
 
 
 @app.command()
@@ -241,12 +300,30 @@ def evaluate(
     run_id: Annotated[
         str | None,
         typer.Option(
-            "--run", help="Run id under experiments/<site_id>/ (reserved for model runs)."
+            "--run", help="Run id under experiments/<site_id>/ to compare with baselines."
         ),
     ] = None,
 ) -> None:
-    """Evaluate baselines per horizon + slice (human-run; AGENTS.md rule 11)."""
+    """Evaluate baselines per horizon + slice, or compare a run (human-run)."""
     root = project_root()
+    if run_id:
+        try:
+            payload = compare_run(site, run_id, root)
+        except (ConfigError, ComparisonError, FileNotFoundError, ValueError) as exc:
+            typer.secho(str(exc), fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=2) from exc
+        typer.echo(f"wrote {root / 'experiments' / site / run_id / 'comparison.md'}")
+        for target, splits in payload["summary"].items():
+            test = splits.get("test")
+            if test:
+                typer.echo(
+                    f"{target} test h>={payload['horizon_start_for_acceptance']}: "
+                    f"MAE {test['mean_model_mae']:.3f}, "
+                    f"skill vs persistence {test['mean_skill_vs_persistence']:+.3f}, "
+                    f"vs climatology {test['mean_skill_vs_climatology']:+.3f}"
+                )
+        return
+
     try:
         report = evaluate_site(site, root)
     except (ConfigError, FileNotFoundError, ValueError) as exc:
@@ -256,13 +333,6 @@ def evaluate(
     json_path, md_path = write_evaluate_report(report, out_dir)
     typer.echo(f"wrote {json_path}")
     typer.echo(f"wrote {md_path}")
-    if run_id:
-        typer.secho(
-            f"note: --run {run_id!r} is reserved for model runs (Phase 4); "
-            "this run evaluated baselines only.",
-            fg=typer.colors.YELLOW,
-            err=True,
-        )
 
 
 @app.command()

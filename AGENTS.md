@@ -84,6 +84,7 @@ python -m cloudcast quality  --site <site_id>    # by-year Markdown/JSON data-qu
 python -m cloudcast features --site <site_id>
 python -m cloudcast train    --site <site_id> --config configs/lgbm_baseline.yaml --device auto
 python -m cloudcast evaluate --site <site_id> --run <run_id>
+python -m cloudcast ablate   --site <site_id> --config configs/lgbm_baseline.yaml  # validation-only ablations
 python -m cloudcast export   --site <site_id> --run <run_id>   # -> models/<site_id>/<version>/
 python -m cloudcast promote  --site <site_id> --version <version>   # make it the active model (updates latest.json)
 python -m cloudcast list-models --site <site_id>               # versions + metrics

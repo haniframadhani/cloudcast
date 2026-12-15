@@ -7,5 +7,24 @@ lags_h: [1, 2, 3, 6, 12, 24, 48, 72, 168]
 
 rolling_windows_h: [3, 6, 12, 24]
 
+# Rolling statistics of the target history (trailing windows ending at t0).
+rolling_stats: [mean, std]
+
+# Recent trajectory of a few slow drivers, lagged at issue time only.
+exogenous_lags_h: [1, 3, 6, 24]
+
+# Feature groups can be disabled globally here or per run in a model config;
+# `python -m cloudcast ablate` drops one group at a time on validation only.
+feature_groups:
+  cloud_history: true
+  thermo: true
+  pressure: true
+  wind: true
+  moisture: true
+  precip: true
+  radiation: true
+  calendar: true
+  solar: true
+
 # The purge gap between chronological splits is derived, not configured:
 # max(horizons_h) + max(lags_h) = 192 h (EVALUATION.md §1, AGENTS.md rule 2).

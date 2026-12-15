@@ -21,6 +21,9 @@ models/*/*/
 
 # Interrupted-training checkpoints
 experiments/*/checkpoints/
+# Per-row predictions are large and derived; the run's metrics/comparison/config
+# files are the tracked experiment record (EVALUATION.md §8).
+experiments/*/*/predictions.parquet
 
 # Machine facts for the current machine only (AGENTS.md rule 13)
 LOCAL_ENVIRONMENT.md
