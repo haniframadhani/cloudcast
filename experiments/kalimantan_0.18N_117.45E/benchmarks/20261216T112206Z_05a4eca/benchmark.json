@@ -1,0 +1,42 @@
+{
+  "backend": null,
+  "batch_size": 256,
+  "config": "configs/gru_baseline.yaml",
+  "created_utc": "2026-12-16T11:22:06.950754+00:00",
+  "experiment_name": "gru_baseline",
+  "git_hash": "05a4eca",
+  "gpu_speedup_cpu_over_gpu": null,
+  "gpu_visible": false,
+  "horizons": 24,
+  "input_channels": 43,
+  "loss": "l1",
+  "model": "gru",
+  "num_targets": 1,
+  "out_dir": "/mnt/data/cloud_coverage_forecast/experiments/kalimantan_0.18N_117.45E/benchmarks/20261216T112206Z_05a4eca",
+  "output": "sigmoid",
+  "requested_device": "auto",
+  "results": [
+    {
+      "batch_size": 256,
+      "device": "cpu",
+      "parameters": 26497,
+      "samples_per_second": 2108.711393518921,
+      "seconds_per_step": 0.12140115559996048,
+      "seconds_total": 0.6070057779998024,
+      "status": "ok",
+      "steps": 5,
+      "threads": 4,
+      "warmup_steps": 1
+    }
+  ],
+  "run_id": "20261216T112206Z_05a4eca",
+  "seed": 0,
+  "site_id": "kalimantan_0.18N_117.45E",
+  "source": "era5",
+  "steps": 5,
+  "target_feature_count": 10,
+  "threads": 4,
+  "torch_version": "2.15.0+cu132",
+  "warmup_steps": 1,
+  "window_h": 48
+}

@@ -4,11 +4,11 @@
 
 Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human decision. Update after every task.
 
-## Current state (handoff — 2026-12-15)
+## Current state (handoff — 2026-12-17)
 
-**Phase 4 is done; Phase 5 has not started — begin at T5.1 (see "Next move" under Phase 5).**
+**Phase 4 and Phase 5 are done (code, tests and the human-run multi-seed experiment grids). Phase 6 (probabilistic forecasting) is next; see the Phase 5 decision block.**
 
-- **Working tree**: all Phase 4 code, configs, tests and docs are uncommitted as of 2026-12-15. Every Phase 4 run records `git_hash: 6e3820a` (the Phase 3 commit) because of that; commit Phase 4 before starting Phase 5 so later run hashes are meaningful.
+- **Working tree**: all Phase 4 + Phase 5 code, configs, tests and docs are uncommitted on top of the Phase 3 commit. Phase 4 runs record `git_hash: 6e3820a`, Phase 5 runs `05a4eca`; commit before starting Phase 6 so later run hashes stay meaningful.
 - **Artifacts**: runs live in `experiments/<site_id>/<run_id>/` (`config.yaml`, `git_hash.txt`, `metrics.json`, `metrics.md`, `notes.md`, `predictions.parquet`, plus `comparison.json/md` after `evaluate --run`); ablations in `experiments/<site_id>/<run_id>_ablations/`; bundles in `models/<site_id>/<run_id>/<target>/h_XX/`. `models/` and `data/` are git-ignored. Experiment records are tracked **except `predictions.parquet`** (git-ignored: 134 MB of per-row output; the tracked metadata/comparison files are ~8 MB). Nothing is deleted from disk. `evaluate --run` needs `predictions.parquet`, so re-running a comparison requires re-training or keeping the local file.
 - **Phase 4 results** (all human-run, example site, `era5`, target `cloud_cover`, test 2024-01-01 → 2026-12-05, h=1–24, acceptance rule is h≥3):
   - Best point model: raw LightGBM L1 — baseline `20261214T040552Z_6e3820a` test MAE 13.564 (bias +5.95), search-long `20261215T090858Z_6e3820a` 13.540; tied within noise, prefer the simpler baseline. Ridge `20261214T035744Z_6e3820a` 14.588.
@@ -87,22 +87,70 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human dec
   - `src/cloudcast/train.py` writes `experiments/<site_id>/<run_id>/` (`config.yaml`, `git_hash.txt`, `metrics.json`, `metrics.md`, `predictions.parquet`, `notes.md`) and bundles under `models/<site_id>/<run_id>/`. `src/cloudcast/compare.py` + `python -m cloudcast evaluate --site <site_id> --run <run_id>` writes `comparison.json`/`comparison.md` with per-horizon skill vs persistence/climatology/diurnal-persistence. **All train/evaluate commands are human-run** (AGENTS.md rule 11); metrics are pasted back by the human. Tests `tests/test_train.py`, `tests/test_compare.py`.
 
 ## Phase 5 — Deep learning (M4)
-**Next move (from 2026-12-15): start at T5.1.**
-- Read the Phase 4 notes above and `PLANNING.md` §5–§6 first. Reuse exactly the same splits (`chronological_split`, purge gap derived from `configs/features.yaml` = 192 h), the same interim table/source, horizons/targets from `configs/features.yaml`, `utils/metrics.py`, and the `experiments/<site_id>/<run_id>/` record shape so DL results are comparable with Phase 4.
-- T5.1: build a windowed sequence module (e.g. `features/windows.py`): input windows ending at issue time `t0` (≤168 h), multi-horizon targets `t0+1..+24`; normalisation statistics fitted on the train split only and stored in the bundle; target-time inputs remain deterministic calendar/solar geometry only (`DATA_SPEC.md` §5; run the `leakage-check` skill before adding features). A natural design is one window tensor per issue time with the horizon as an output dimension (contrast with Phase 4's per-horizon tabular models).
-- T5.2: GRU/LSTM encoder → multi-horizon head in `models/`; select the device only via `utils/device.py::get_device(cfg)`; CPU must always work; optional AMD GPU via ROCm on Linux.
-- T5.5/T5.5a: training loop (early stopping, LR schedule, gradient clipping, thread count), checkpoint `best`/`last` with `--resume`, export `weights.safetensors`. Follow AGENTS.md rules 10/11: no pickle, weights git-ignored, **the human runs every real train/evaluate/export**; agent writes code/configs/tests (stub-based by default, real fits under `@pytest.mark.needs_run`) and hands over exact commands.
-- T5.6: comparison script across models under identical splits/metrics, ≥3 seeds with mean ± std; validate against the Phase 4 LightGBM baseline. T5.7: bounded output (sigmoid ×100) vs clip.
-- Still open before/while doing T5.6: the Phase 4 bias result shows L1/median forecasts run ~+6 pp high on the U-shaped target; decide (ask the human) whether Phase 5 reports MAE only or MAE + bias/RMSE and whether an unbiased variant is required (see `PLANNING.md` §10).
-- [ ] T5.1 Windowed dataset (PyTorch `Dataset`), normalization fitted on train
-- [ ] T5.2 GRU/LSTM encoder → multi-horizon head
-- [ ] T5.3 TCN
-- [ ] T5.4 Small Transformer/N-HiTS-style variant (CPU-sized, optional)
-- [ ] T5.5 Training loop: early stopping, LR schedule, gradient clipping, device + thread count from config; benchmark CPU vs AMD GPU speed
-- [ ] T5.5a Checkpointing: save `best` and `last` (weights, optimizer, epoch, RNG) every epoch; `--resume` support; export `weights.safetensors`
-- [ ] T5.5b Test (`needs_run`, human only): weights trained on GPU load and give matching outputs on CPU
-- [ ] T5.6 (human runs the experiments; agent builds the comparison/report script) Compare all models under identical split and metrics; multiple seeds (>=3) with mean ± std
-- [ ] T5.7 Bounded output (sigmoid ×100) vs unbounded + clip
+**Status: done (2026-12-17) — code, default tests and the 3-seed × 4-architecture experiment grid are complete (all runs human-run).**
+- 3-seed results (human-run, same site/split, 48 h window, L1 loss, sigmoid output, CPU; mean ± sample std; every bounded architecture beats persistence, climatology and diurnal persistence at 22/22 test horizons ≥3 h):
+
+  | model | seeds | test MAE all h | test MAE h≥3 | test RMSE | test bias | skill vs persistence h≥3 | Δ vs LightGBM h≥3 |
+  |---|---|---|---|---|---|---|---|
+  | tcn_baseline | 3 | **13.315 ± 0.031** | **13.825 ± 0.032** | **21.657 ± 0.082** | +6.261 | **0.190** | **−0.340** |
+  | transformer_baseline | 3 | 13.339 ± 0.024 | 13.851 ± 0.014 | 21.820 ± 0.160 | +6.418 | 0.189 | −0.314 |
+  | gru_baseline | 3 | 13.398 ± 0.073 | 13.913 ± 0.077 | 21.837 ± 0.115 | +6.362 | 0.185 | −0.251 |
+  | lstm_baseline | 3 | 13.516 ± 0.028 | 14.005 ± 0.006 | 22.073 ± 0.090 | +6.626 | 0.179 | −0.159 |
+  | lightgbm (Phase 4 baseline) | 1 | 13.564 | 14.164 | 22.074 | +5.949 | 0.172 | — |
+
+  - Validation: GRU 11.153 ± 0.051, TCN 11.183 ± 0.061, Transformer 11.230 ± 0.026, LSTM 11.324 ± 0.090 (all below the LightGBM val 11.535, but the DL val→test gap is ~2.2 pp, so the val advantage does not fully transfer).
+  - **Architecture ranking is not separable**: TCN vs Transformer differ by 0.026 MAE at h≥3 against seed stds of 0.032/0.014; TCN vs GRU 0.088; GRU vs LSTM 0.092. Only LSTM is consistently last (0.18 behind TCN). Treat TCN/Transformer/GRU as tied and choose on cost: GRU 16 min, Transformer 27 min, TCN 31 min per CPU run.
+  - LightGBM remains better at h=1–2 (test h=1 5.69 vs 6.6–7.2 DL, h=2 8.52 vs 8.8–9.1), so a per-horizon hybrid would gain only ~0.05 MAE overall — not worth the extra production path.
+  - Transformer seed 1 hit the epoch cap (`early_stopped=False`, best epoch 24/25); all other runs early-stopped. Raising `max_epochs` is the only untested lever, expected gain ≲0.03 MAE.
+  - Bounded vs unbounded (seed 0 only, `gru_unbounded` `20261216T112443Z_05a4eca`): sigmoid 13.356 vs clip 13.883 test MAE and 22/22 vs 21/22 horizons — **keep `output: sigmoid`**; the clip variant is not being extended to 3 seeds.
+  - Run IDs — GRU seed 0/1/2: `20261216T090328Z`, `20261216T115910Z`, `20261216T132657Z`; LSTM: `20261216T093234Z`, `20261216T121217Z`, `20261216T134040Z`; TCN: `20261216T095656Z`, `20261216T122258Z`, `20261216T134921Z`; Transformer: `20261216T103959Z`, `20261216T125348Z`, `20261216T142148Z` (all `_05a4eca`). The duplicate GRU seed-0 run `20261216T110708Z_05a4eca` was removed from the experiment tree, so `compare-models` now reports 3 seeds for all four groups.
+  - Still open: GPU benchmark (no GPU visible) and ONNX/onnxruntime export (Phase 8).
+- Code: `src/cloudcast/features/windows.py` (causal windows ending at `t0`, deterministic target-time calendar/solar features, train-only `WindowScaler`/`WindowedDataset`), `src/cloudcast/models/sequence.py` + `sequence_params.py` (GRU, LSTM, causal TCN, small Transformer; multi-horizon head; sigmoid×100/`clip`; masked L1/Huber/MSE), `models/checkpoint.py` (safetensors weights + optimizer, JSON metadata/RNG, no pickle), `models/sequence_bundle.py` (checksummed `weights.safetensors` + `scaler.json` + `bundle.json`), `train_sequence.py` (chronological split with 192 h purge, early stopping, Plateau/Cosine LR, gradient clipping, `num_threads`, `best`/`last` checkpoints, `--resume`, experiment record + `train_log.jsonl`), `compare_models.py` (multi-seed mean±sample std, deltas/skill vs Phase 4 LightGBM baseline), `benchmark.py` (synthetic CPU/GPU step timing).
+- Configs: `configs/gru_baseline.yaml`, `gru_unbounded.yaml` (`output: clip`), `lstm_baseline.yaml`, `tcn_baseline.yaml`, `transformer_baseline.yaml`; `configs/train.yaml` has `num_threads: 4`; `pyproject.toml` `.[dl]` adds `safetensors`. Weights/checkpoints/bundles stay git-ignored (`.gitignore`: `experiments/*/*/checkpoints/`, `models/*/*/`).
+- CLI: `train` dispatches sequence configs and adds `--seed`/`--resume` (rejected for tabular configs); `compare-models`, `benchmark`; `evaluate --run` reuses Phase 4 comparison. Default `pytest` passes without torch/safetensors; real forward/training/bundle/GPU→CPU tests are `@pytest.mark.needs_run` (19 tests, skipped by default).
+- Evaluation decision: `PLANNING.md` §10 resolved — report MAE + RMSE + bias in the Phase 4 record shape; L1 default loss; no separate unbiased model required.
+- **Decision (2026-12-17): close Phase 5.** The 3-seed grid answers the architecture question: TCN, Transformer and GRU are tied within seed noise (13.315/13.339/13.398 test MAE, stds 0.014–0.077) and LSTM is last. No further architecture search is justified; remaining tuning levers are worth ≲0.03 MAE (Transformer epoch cap, longer windows) while the dominant error is the +6.3 pp bias and the target's intrinsic spread.
+- **Preferred model families:** LightGBM for the point forecast at h=1–2 and as the cheap baseline; TCN as the DL reference for h≥3. Deep learning buys ~0.34 MAE at h≥3 and ~0.67 overall over the Phase 4 LightGBM run at 15–30 min CPU training versus seconds, so the DL path is optional unless Phase 6 probabilistic work needs a sequence model.
+- **Optional follow-ups (human-run, only if wanted):** raise `max_epochs` to 40 for `configs/transformer_baseline.yaml` (seed 1 hit the cap) and rerun 3 seeds; or test `window_h: 168` for TCN. Both are cheap but expected to move MAE by less than the seed std.
+  ```sh
+  # Only if pursuing the epoch-cap question:
+  python -m cloudcast train --site <site_id> --config configs/transformer_baseline.yaml --device auto --seed 0
+  python -m cloudcast train --site <site_id> --config configs/transformer_baseline.yaml --device auto --seed 1
+  python -m cloudcast train --site <site_id> --config configs/transformer_baseline.yaml --device auto --seed 2
+  python -m cloudcast evaluate --site <site_id> --run <run_id>
+  python -m cloudcast compare-models --site <site_id>
+  ```
+  Note: `compare-models` still pools the 6 Phase 4 LightGBM runs (all seed 0), so its LightGBM `std` is across configurations, not seeds; read that row as one baseline. Phase 5 groups now each have 3 seeds and no warnings.
+  Result files: `experiments/<site_id>/model_comparison.md`, each run's `metrics.md`, and `comparison.md`.
+- **Paired block bootstrap (human-run; tests EVALUATION.md §7):** run on the best-seed runs from each architecture to see whether the 3-seed gaps are real on the test period. `--run-a` minus `--run-b`; negative diff = A better.
+  ```sh
+  # TCN vs GRU (seed 2, the leaders' held-out seeds), and TCN vs the LightGBM point model:
+  python -m cloudcast compare-runs --site <site_id> \
+    --run-a 20261216T134921Z_05a4eca --run-b 20261216T132657Z_05a4eca
+  python -m cloudcast compare-runs --site <site_id> \
+    --run-a 20261216T134921Z_05a4eca --run-b 20261214T040552Z_6e3820a
+  ```
+  Result files: `experiments/<site_id>/bootstrap/<run_a>__vs__<run_b>/bootstrap.md` (+ `.json`). Needs each run's local `predictions.parquet` (git-ignored); ~2 s per pair, same split/target default `test`/`cloud_cover`, 7-day blocks, 1000 resamples, seed 0.
+- [x] T5.1 Windowed dataset (PyTorch `Dataset`), normalization fitted on train
+  - `src/cloudcast/features/windows.py` + `tests/test_features_windows.py`; causal channel builder, target-time geometry whitelist, train-only `WindowScaler` stored in bundle, masks for in-split finite labels.
+- [x] T5.2 GRU/LSTM encoder → multi-horizon head
+  - `src/cloudcast/models/sequence.py` (`gru`/`lstm` via shared `SequenceForecaster`), config defaults/validation in `sequence_params.py`, configs `gru_baseline.yaml`, `gru_unbounded.yaml`, `lstm_baseline.yaml`; `tests/test_sequence_models.py` (`needs_run` real forward), `tests/test_sequence_params.py`.
+- [x] T5.3 TCN
+  - Causal dilated Conv1d stack (`TCNEncoder`/`TCNBlock`, left-padded only) in `sequence.py` + `configs/tcn_baseline.yaml`.
+- [x] T5.4 Small Transformer/N-HiTS-style variant (CPU-sized, optional)
+  - Small encoder-only Transformer with sinusoidal positions (`d_model=48`, `nhead=4`, 2 layers) in `sequence.py` + `configs/transformer_baseline.yaml`.
+- [x] T5.5 Training loop: early stopping, LR schedule, gradient clipping, device + thread count from config; benchmark CPU vs AMD GPU speed
+  - `src/cloudcast/train_sequence.py` (device only via `get_device`, `torch.set_num_threads`, Plateau/Cosine, early stopping, gradient clip, `--resume`), `src/cloudcast/benchmark.py` + CLI `benchmark` (synthetic steps; writes `experiments/<site_id>/benchmarks/<run_id>/benchmark.{json,md}`), tests `tests/test_train_sequence.py`, `tests/test_benchmark.py`.
+- [x] T5.5a Checkpointing: save `best` and `last` (weights, optimizer, epoch, RNG) every epoch; `--resume` support; export `weights.safetensors`
+  - `src/cloudcast/models/checkpoint.py` (safetensors weights/optimizer, JSON metadata + RNG + SHA-256, no pickle), `src/cloudcast/models/sequence_bundle.py` (`weights.safetensors`, `scaler.json`, `bundle.json` checksums/site check), bundle written under `models/<site_id>/<run_id>/sequence/`; tests `tests/test_checkpoint.py`, `tests/test_sequence_bundle.py`, resume test in `tests/test_train_sequence.py`.
+- [x] T5.5b Test (`needs_run`, human only): weights trained on GPU load and give matching outputs on CPU
+  - `tests/test_checkpoint.py::test_gpu_checkpoint_loads_on_cpu_with_matching_outputs` and `tests/test_sequence_bundle.py::test_gpu_saved_bundle_loads_on_cpu_with_matching_outputs` (skip when no CUDA/ROCm device is visible; run with `pytest -m needs_run`).
+- [x] T5.6 (human runs the experiments; agent builds the comparison/report script) Compare all models under identical split and metrics; multiple seeds (>=3) with mean ± std
+  - `src/cloudcast/compare_models.py` + CLI `compare-models` writes `experiments/<site_id>/model_comparison.{json,md}`; groups by `experiment_name`/`model`, mean ± sample std per horizon and aggregates (`all_h`, `h_ge_3`), deltas/skill vs Phase 4 LightGBM baseline (or `--baseline-run`), compatibility checks; tests `tests/test_compare_models.py`. **Done: 3 seeds for all four bounded architectures; TCN/Transformer/GRU statistically tied, LSTM last.**
+- [x] T5.7 Bounded output (sigmoid ×100) vs unbounded + clip
+  - `output: sigmoid` vs `output: clip` in config; `SequenceForecaster.forward`/`predict_percent` + bundle clip to [0,100]; `configs/gru_baseline.yaml` vs `configs/gru_unbounded.yaml`; tests in `test_sequence_models.py`, `test_sequence_bundle.py`, `test_config_deep.py`. **Done (seed 0, 1 seed by design): sigmoid GRU test MAE 13.356 vs clip 13.883, 22/22 vs 21/22 horizons ≥3 h — keep `output: sigmoid`.**
+- [x] T5.8 Paired block-bootstrap confidence intervals on model differences (EVALUATION.md §7)
+  - `src/cloudcast/utils/bootstrap.py` + CLI `compare-runs`: pairs two runs' `predictions.parquet` on `(issue_time, target_time, horizon_h)`, resamples calendar-aligned 7-day *issue-time* blocks (keeps auto-correlation and cross-horizon correlation), reports `diff = MAE_A − MAE_B`, percentile CI, P(A better) and a two-sided bootstrap p-value for `all_h` and `accepted` (the h≥`horizon_min` subset) plus per horizon; writes `experiments/<site_id>/bootstrap/<run_a>__vs__<run_b>/bootstrap.{json,md}`. Skill differences vs a fixed baseline scale linearly (`/ MAE_baseline`). Tests `tests/test_bootstrap.py` (14) + CLI test; ~1.7 s on 616k rows. **Human runs the comparisons; results pending.**
 
 ## Phase 6 — Probabilistic forecasting (M5)
 - [ ] T6.1 Quantile regression (10/50/90) with LightGBM and NN

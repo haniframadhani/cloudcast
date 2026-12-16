@@ -18,7 +18,9 @@ from typing import Annotated
 import typer
 
 from cloudcast import __version__
+from cloudcast.benchmark import run_benchmark
 from cloudcast.compare import ComparisonError, compare_run
+from cloudcast.compare_models import compare_models as build_model_comparison_report
 from cloudcast.data.clean import CleanError, build_table, write_interim
 from cloudcast.data.download import (
     DownloadError,
@@ -29,14 +31,30 @@ from cloudcast.data.download import (
 from cloudcast.data.quality import build_site_report
 from cloudcast.evaluate import evaluate_site, write_evaluate_report
 from cloudcast.features.build import FeaturesError, build_site_features
+from cloudcast.models.checkpoint import CheckpointError
 from cloudcast.models.dependencies import MissingDependencyError
+from cloudcast.models.sequence import SequenceError
+from cloudcast.models.sequence_bundle import BundleError
+from cloudcast.models.sequence_params import SEQUENCE_MODELS
 from cloudcast.train import run_ablations, run_training
+from cloudcast.train_sequence import run_sequence_training
+from cloudcast.utils.bootstrap import (
+    REPORT_JSON as BOOTSTRAP_JSON,
+)
+from cloudcast.utils.bootstrap import (
+    REPORT_MD as BOOTSTRAP_MD,
+)
+from cloudcast.utils.bootstrap import (
+    BootstrapError,
+    compare_runs,
+)
 from cloudcast.utils.config import (
     ConfigError,
     load_data,
     load_site,
     load_train,
     project_root,
+    read_model_name,
 )
 from cloudcast.utils.device import DeviceError, get_device
 
@@ -245,17 +263,47 @@ def train(
     site: Annotated[str, typer.Option("--site", help="Site id.")],
     config: Annotated[Path, typer.Option("--config", help="Model run config YAML.")],
     device: Annotated[str, typer.Option("--device", help="auto | cpu | gpu.")] = "auto",
+    seed: Annotated[
+        int | None,
+        typer.Option("--seed", help="Override the run seed (sequence models; multi-seed runs)."),
+    ] = None,
+    resume: Annotated[
+        str | None,
+        typer.Option(
+            "--resume",
+            help="Sequence run id or checkpoint dir to resume from (experiments/<site>/<run>).",
+        ),
+    ] = None,
 ) -> None:
-    """Train a tabular model for one site (human-run; AGENTS.md rule 11)."""
+    """Train a tabular or sequence model for one site (human-run; AGENTS.md rule 11)."""
     root = project_root()
     try:
-        metrics = run_training(site, config, root, device=device)
+        model_name = read_model_name(config, root)
+        if model_name in SEQUENCE_MODELS:
+            metrics = run_sequence_training(
+                site,
+                config,
+                root,
+                device=device,
+                resume=resume,
+                seed=seed,
+            )
+        else:
+            if seed is not None or resume is not None:
+                raise ConfigError(
+                    "--seed and --resume are supported for sequence models only; "
+                    "set seed in the tabular model config"
+                )
+            metrics = run_training(site, config, root, device=device)
     except (
         ConfigError,
         FeaturesError,
         FileNotFoundError,
         DeviceError,
         MissingDependencyError,
+        SequenceError,
+        CheckpointError,
+        BundleError,
     ) as exc:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from exc
@@ -333,6 +381,167 @@ def evaluate(
     json_path, md_path = write_evaluate_report(report, out_dir)
     typer.echo(f"wrote {json_path}")
     typer.echo(f"wrote {md_path}")
+
+
+@app.command("compare-models")
+def compare_models_command(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+    run_ids: Annotated[
+        list[str] | None,
+        typer.Option("--run", help="Run id to include; repeat for several runs."),
+    ] = None,
+    runs: Annotated[
+        str | None,
+        typer.Option("--runs", help="Comma-separated run ids to include."),
+    ] = None,
+    baseline_run: Annotated[
+        str | None,
+        typer.Option("--baseline-run", help="Run id to use as the baseline (default: LightGBM)."),
+    ] = None,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out-dir", help="Directory for model_comparison.json/md."),
+    ] = None,
+) -> None:
+    """Compare models/seeds under identical splits and metrics (T5.6; human-run)."""
+    root = project_root()
+    selected: list[str] = list(run_ids or [])
+    if runs:
+        selected.extend(part.strip() for part in runs.split(",") if part.strip())
+    try:
+        payload = build_model_comparison_report(
+            site,
+            run_ids=selected or None,
+            baseline_run=baseline_run,
+            root=root,
+            out_dir=out_dir,
+        )
+    except (ConfigError, ComparisonError, FileNotFoundError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    destination = out_dir if out_dir is not None else root / "experiments" / site
+    typer.echo(f"wrote {destination / 'model_comparison.md'}")
+    typer.echo(f"wrote {destination / 'model_comparison.json'}")
+    for target, block in payload.get("targets", {}).items():
+        for label, group in block.get("groups", {}).items():
+            test = group.get("splits", {}).get("test")
+            if not test:
+                continue
+            agg = test["aggregates"]["h_ge_3"]["mae"]
+            if agg["mean"] is not None:
+                typer.echo(
+                    f"{target} · {label} ({group['n_seeds']} seed(s)): "
+                    f"test MAE h>=3 {agg['mean']:.3f}"
+                    + (f" ± {agg['std']:.3f}" if agg["std"] is not None else "")
+                )
+
+
+@app.command("compare-runs")
+def compare_runs_command(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+    run_a: Annotated[str, typer.Option("--run-a", help="First run id (A).")],
+    run_b: Annotated[str, typer.Option("--run-b", help="Second run id (B).")],
+    split: Annotated[str, typer.Option("--split", help="Split to compare.")] = "test",
+    target: Annotated[str, typer.Option("--target", help="Target column.")] = "cloud_cover",
+    horizon_min: Annotated[
+        int, typer.Option("--horizon-min", help="Minimum horizon for the acceptance subset.")
+    ] = 3,
+    block_days: Annotated[int, typer.Option("--block-days", help="Block length in days.")] = 7,
+    resamples: Annotated[int, typer.Option("--resamples", help="Bootstrap resamples.")] = 1000,
+    seed: Annotated[int, typer.Option("--seed", help="Bootstrap RNG seed.")] = 0,
+    alpha: Annotated[float, typer.Option("--alpha", help="1 - confidence level.")] = 0.05,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out-dir", help="Directory for bootstrap.json/md."),
+    ] = None,
+) -> None:
+    """Paired 7-day block bootstrap of the MAE difference between two runs (human-run)."""
+    root = project_root()
+    try:
+        payload = compare_runs(
+            site,
+            run_a,
+            run_b,
+            split=split,
+            target=target,
+            horizon_min=horizon_min,
+            block_days=block_days,
+            n_resamples=resamples,
+            seed=seed,
+            alpha=alpha,
+            root=root,
+            out_dir=out_dir,
+        )
+    except (ConfigError, BootstrapError, FileNotFoundError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    destination = (
+        out_dir
+        if out_dir is not None
+        else root / "experiments" / site / "bootstrap" / f"{run_a}__vs__{run_b}"
+    )
+    key = f"h>={horizon_min}"
+    block = payload["metrics"]["accepted"]
+    if block["mae_a"] is None or block["mae_b"] is None or block["diff"] is None:
+        summary = f"{target} · {key}: MAE not available"
+    else:
+        summary = (
+            f"{target} · {key}: MAE {run_a} {block['mae_a']:.3f} vs {run_b} "
+            f"{block['mae_b']:.3f}; diff {block['diff']:+.3f}"
+        )
+        if block["diff_ci_low"] is not None and block["diff_ci_high"] is not None:
+            summary += f" ({block['diff_ci_low']:+.3f} .. {block['diff_ci_high']:+.3f})"
+        if block["p_two_sided"] is not None:
+            summary += f", p={block['p_two_sided']:.3f}"
+    typer.echo(summary)
+    typer.echo(f"wrote {destination / BOOTSTRAP_JSON}")
+    typer.echo(f"wrote {destination / BOOTSTRAP_MD}")
+
+
+@app.command()
+def benchmark(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+    config: Annotated[Path, typer.Option("--config", help="Sequence model config YAML.")],
+    device: Annotated[str, typer.Option("--device", help="auto | cpu | gpu.")] = "auto",
+    steps: Annotated[int, typer.Option("--steps", help="Timed training steps per device.")] = 5,
+    batch_size: Annotated[
+        int | None,
+        typer.Option("--batch-size", help="Override the config batch size."),
+    ] = None,
+) -> None:
+    """Benchmark synthetic CPU vs GPU step speed for a sequence model (human-run)."""
+    root = project_root()
+    try:
+        payload = run_benchmark(
+            site,
+            config,
+            root,
+            device=device,
+            steps=steps,
+            batch_size=batch_size,
+        )
+    except (
+        ConfigError,
+        FileNotFoundError,
+        DeviceError,
+        MissingDependencyError,
+        SequenceError,
+        ValueError,
+    ) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"wrote {payload['out_dir']}")
+    for row in payload["results"]:
+        if row.get("status") == "ok":
+            typer.echo(
+                f"{row['device']}: {row['seconds_per_step']:.4f} s/step, "
+                f"{row['samples_per_second']:.1f} samples/s"
+            )
+        else:
+            typer.echo(f"{row['device']}: {row.get('status')} ({row.get('error', '')})")
+    speedup = payload.get("gpu_speedup_cpu_over_gpu")
+    if speedup is not None:
+        typer.echo(f"GPU speedup (CPU/GPU step time): {speedup:.2f}x")
 
 
 @app.command()

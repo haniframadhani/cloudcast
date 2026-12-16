@@ -1,0 +1,36 @@
+# Small Transformer encoder multi-horizon baseline (TASKS.md T5.4, CPU-sized).
+# Human-run: python -m cloudcast train --site <site_id> --config configs/transformer_baseline.yaml
+model: transformer
+name: transformer_baseline
+targets: [cloud_cover]
+window_h: 48
+output: sigmoid
+loss: l1
+huber_delta: 1.0
+batch_size: 256
+max_epochs: 25
+learning_rate: 0.001
+weight_decay: 0.0001
+gradient_clip_norm: 1.0
+early_stopping_patience: 5
+early_stopping_min_delta: 0.0
+lr_scheduler:
+  type: plateau
+  factor: 0.5
+  patience: 2
+  min_lr: 0.00001
+num_threads: 4
+num_workers: 0
+max_train_windows: 50000
+train_stride_h: 4
+shuffle: true
+params:
+  d_model: 48
+  nhead: 4
+  num_layers: 2
+  dim_feedforward: 96
+  dropout: 0.1
+  head_hidden: 64
+  horizon_embedding: 8
+feature_groups: {}
+seed: null

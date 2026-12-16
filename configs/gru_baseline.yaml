@@ -1,0 +1,35 @@
+# GRU multi-horizon sequence baseline (TASKS.md T5.2, T5.5).
+# Human-run: python -m cloudcast train --site <site_id> --config configs/gru_baseline.yaml
+# Multi-seed: add --seed 1 / --seed 2 with the same config and experiment_name.
+model: gru
+name: gru_baseline
+targets: [cloud_cover]            # set `targets: []` for all four cloud layers
+window_h: 48                      # input window ending at issue time t0 (<= 168 h)
+output: sigmoid                   # sigmoid * 100, bounded in [0, 100]
+loss: l1                          # MAE-optimal point loss
+huber_delta: 1.0
+batch_size: 256
+max_epochs: 25
+learning_rate: 0.001
+weight_decay: 0.0001
+gradient_clip_norm: 1.0
+early_stopping_patience: 5
+early_stopping_min_delta: 0.0
+lr_scheduler:
+  type: plateau                   # none | plateau | cosine
+  factor: 0.5
+  patience: 2
+  min_lr: 0.00001
+num_threads: 4
+num_workers: 0
+max_train_windows: 50000          # random subsample of train issue times; null = all
+train_stride_h: 4                 # stride over candidate train issue times
+shuffle: true
+params:
+  hidden_size: 64
+  num_layers: 1
+  dropout: 0.1
+  head_hidden: 64
+  horizon_embedding: 8
+feature_groups: {}
+seed: null                        # null -> configs/train.yaml seed; override with --seed

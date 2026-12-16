@@ -19,8 +19,8 @@ data/*/processed/
 # Trained weights are not committed (AGENTS.md rule 10)
 models/*/*/
 
-# Interrupted-training checkpoints
-experiments/*/checkpoints/
+# Per-run training checkpoints (weights + optimizer + RNG state)
+experiments/*/*/checkpoints/
 # Per-row predictions are large and derived; the run's metrics/comparison/config
 # files are the tracked experiment record (EVALUATION.md §8).
 experiments/*/*/predictions.parquet

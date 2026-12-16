@@ -4,20 +4,23 @@ Forecast future cloud cover (total and low/mid/high layers, in %) for a point
 location from Open-Meteo hourly history. Read `AGENTS.md` first, then
 `PLANNING.md`, `TASKS.md`, `DATA_SPEC.md`, `EVALUATION.md`, `RESULT_SPEC.md`.
 
-## Status (Phase 4 done — Phase 5 next)
+## Status (Phase 5 code ready — human-run experiments next)
 
 Done: package skeleton, typed config loaders, device/seed/logging helpers,
 leakage guard, CLI `setup-check`, download + clean + quality report, calendar +
 solar + lag/rolling features, the direct multi-horizon dataset, Ridge and
 LightGBM per-horizon training with native bundles, baseline comparison,
-ablations and experiment logging, tests and tooling. Phase 4 results and the
-handoff summary are in `TASKS.md` ("Current state").
+ablations and experiment logging, and Phase 5 sequence models (GRU, LSTM,
+causal TCN, small Transformer; causal windows; train-only scaler; early
+stopping/LR schedule/gradient clipping; safetensors checkpoints and bundles;
+`compare-models`; CPU/GPU `benchmark`). Phase 4 results and the Phase 5
+handoff are in `TASKS.md`.
 
-Next: Phase 5 deep learning, starting at T5.1 in `TASKS.md`.
+Next: the human installs the DL extra and runs the sequence experiments in
+`TASKS.md` Phase 5; the agent does not run training/evaluation.
 
-Not built yet: deep-learning models and the packaging commands
-(`export`/`promote`/`list-models`/`predict`). Those CLI commands exist with
-their final options and stop with exit code 2.
+Not built yet: the packaging commands (`export`/`promote`/`list-models`/`predict`).
+Those CLI commands exist with their final options and stop with exit code 2.
 
 ## Install
 
@@ -30,7 +33,7 @@ pip install -e ".[dev]"         # base + pytest + ruff
 ```
 
 Optional extras: `.[ml]` (scikit-learn, LightGBM), `.[explain]` (SHAP),
-`.[dl]` (PyTorch),
+`.[dl]` (PyTorch, safetensors),
 `.[inference]` (ONNX Runtime, safetensors), `.[download]` (Open-Meteo client,
 request cache and retry). For PyTorch use the CPU wheel
 (`pip install torch --index-url https://download.pytorch.org/whl/cpu`) or the
@@ -70,9 +73,16 @@ in the git-ignored `LOCAL_ENVIRONMENT.md`, not in this README (AGENTS.md rule
 - `configs/features.yaml` — targets, horizons, lags, rolling windows, rolling
   stats, exogenous lags and feature groups. The split purge gap is derived as
   `max(horizons) + max(lags)` (192 h).
-- `configs/train.yaml` — seed, requested device, validation/test years.
+- `configs/train.yaml` — seed, requested device, validation/test years, PyTorch
+  CPU thread count.
 - `configs/ridge_baseline.yaml`, `configs/lgbm_baseline.yaml` — one model run
   each (targets, params, search grid, early stopping, optional SHAP rows).
+- `configs/gru_baseline.yaml`, `configs/lstm_baseline.yaml`,
+  `configs/tcn_baseline.yaml`, `configs/transformer_baseline.yaml` — sequence
+  models (window length, multi-horizon head, loss, scheduler, seed override).
+- `configs/gru_unbounded.yaml` — same settings as the GRU baseline with
+  `output: clip` (unbounded head clipped to [0, 100] at prediction) for the
+  T5.7 bounded-vs-clip comparison.
 - `configs/lgbm_l2.yaml` (squared-error loss), `configs/lgbm_all_targets.yaml`
   (`targets: []`, all cloud layers) and `configs/lgbm_search*.yaml`
   (validation-only random search; the `_long` variant raises the round cap to
@@ -93,7 +103,12 @@ python -m cloudcast clean --site <site_id>             # raw CSVs -> interim par
 python -m cloudcast quality --site <site_id>           # by-year Markdown/JSON quality report
 python -m cloudcast features --site <site_id>          # -> data/<site_id>/processed/features_<source>.parquet
 python -m cloudcast train    --site <site_id> --config configs/lgbm_baseline.yaml --device auto
+python -m cloudcast train    --site <site_id> --config configs/gru_baseline.yaml --device auto --seed 0
+#   sequence configs: gru/lstm/tcn/transformer_baseline.yaml, gru_unbounded.yaml
+#   --seed overrides the run seed (repeat for seeds 0/1/2); --resume <run_id> resumes
 python -m cloudcast evaluate --site <site_id> --run <run_id>      # comparison vs baselines
+python -m cloudcast compare-models --site <site_id>              # multi-seed/model mean ± std report
+python -m cloudcast benchmark --site <site_id> --config configs/gru_baseline.yaml --device auto
 python -m cloudcast ablate   --site <site_id> --config configs/lgbm_baseline.yaml   # validation only
 python -m cloudcast export   --site <site_id> --run <run_id>
 python -m cloudcast promote  --site <site_id> --version <version>

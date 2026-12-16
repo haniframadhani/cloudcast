@@ -118,7 +118,7 @@ Chronological split (train / validation / test) with a purge gap; walk-forward C
 - **M1** Full-history download for one site + EDA report
 - **M2** Baselines + evaluation harness
 - **M3** LightGBM multi-horizon beating baselines
-- **M4** Deep sequence models + comparison table
+- **M4** Deep sequence models + comparison table — **done 2026-12-17**: GRU/LSTM/TCN/Transformer at 3 seeds each; TCN, Transformer and GRU tied within seed noise, LSTM last; see `TASKS.md` Phase 5.
 - **M5** Probabilistic forecasts + calibration
 - **M6** Packaging (CLI/API), docs, final report
 
@@ -131,4 +131,5 @@ Add new questions here with date and who answered.
 - [x] 2026-12-11: hour-of-day features when a site's historic zone offset differs from its current one (some zones changed offset in the past; the downloader's `time_local` reflects the historic offset): use the historic offset (zoneinfo per timestamp) or one fixed offset from the site config? Affects T4.1; decide before building calendar features.
   - Note 2026-12-12: T2.5/T2.6 use `zoneinfo` historic offsets for display and calendar-year summaries. This puts the first ERA5 row of the example site on local 1939-12-31 (+07:20 before 1941), i.e. one boundary row in the previous local year; all modelling still uses UTC.
   - **Resolved 2026-12-14 (human): use one fixed UTC offset taken from the site config.** `features/calendar.py` converts `time_utc + fixed_offset` for hour/day-of-year/month; historic zoneinfo offsets stay in display/summary code only. Rationale: the calendar feature of a lead-time forecast should be a deterministic function of the timestamp, and a fixed offset keeps it consistent across the whole history. Solar geometry uses longitude directly, so it is unaffected.
-- [ ] 2026-12-15: Phase 5 evaluation — should the sequence models be optimized and reported for MAE only (L1, as Phase 4), or also checked for bias / RMSE? Phase 4 showed L1 median forecasts run ~+6 pp high on the U-shaped cloud-cover target while L2 is near-unbiased but ~1 pp worse in MAE, and post-hoc bias calibration lost 1.58 pp MAE. Decide before the T5.6 comparison table.
+- [x] 2026-12-15: Phase 5 evaluation — should the sequence models be optimized and reported for MAE only (L1, as Phase 4), or also checked for bias / RMSE? Phase 4 showed L1 median forecasts run ~+6 pp high on the U-shaped cloud-cover target while L2 is near-unbiased but ~1 pp worse in MAE, and post-hoc bias calibration lost 1.58 pp MAE. Decide before the T5.6 comparison table.
+  - **Resolved 2026-12-16 (human): report MAE + RMSE + bias in the same record shape as Phase 4; no separate unbiased variant required.** Sequence models default to L1 loss (configurable `l1`/`huber`/`mse`), and the multi-model comparison reports all three metrics plus skill scores against the same baselines.

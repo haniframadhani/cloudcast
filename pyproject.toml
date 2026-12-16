@@ -23,7 +23,7 @@ dependencies = [
 ml = ["scikit-learn>=1.4", "lightgbm>=4.3"]
 # Optional SHAP feature explanations (T4.6); logging-only, never an input.
 explain = ["shap>=0.44"]
-dl = ["torch>=2.2"]
+dl = ["torch>=2.2", "safetensors>=0.4"]
 inference = ["onnx>=1.16", "onnxruntime>=1.17", "safetensors>=0.4"]
 # Open-Meteo downloader (cloudcast download).
 download = [

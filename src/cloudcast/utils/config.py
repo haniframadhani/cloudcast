@@ -15,6 +15,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 
+from cloudcast.models.sequence_params import (
+    LOSSES,
+    OUTPUT_MODES,
+    SEQUENCE_MODELS,
+    resolve_architecture_params,
+)
+
 # Source suffixes documented in DATA_SPEC.md §2. `best_match` is the Open-Meteo
 # API name for the `archive_best_match` blend (see `cloudcast.data.download`).
 KNOWN_SOURCES = (
@@ -373,6 +380,23 @@ def _as_feature_groups(value: Any, path: Path) -> dict[str, bool]:
     return groups
 
 
+def _as_feature_overrides(value: Any, path: Path) -> dict[str, bool]:
+    """Only the groups explicitly listed in a model config (no defaults)."""
+    if value in (None, ""):
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"{path}: feature_groups must be a mapping, got {value!r}")
+    unknown = sorted(set(value) - set(FEATURE_GROUPS))
+    if unknown:
+        raise ConfigError(
+            f"{path}: unknown feature group(s) {unknown}; allowed: {list(FEATURE_GROUPS)}"
+        )
+    return {
+        str(name): _as_bool(enabled, f"feature_groups.{name}", path)
+        for name, enabled in value.items()
+    }
+
+
 def load_features(root: Path | None = None) -> FeaturesConfig:
     """Load and validate ``configs/features.yaml``."""
     base = Path(root) if root is not None else project_root()
@@ -401,12 +425,13 @@ def load_features(root: Path | None = None) -> FeaturesConfig:
 
 @dataclass(frozen=True)
 class TrainConfig:
-    """Run defaults: seed, requested device and chronological split sizes."""
+    """Run defaults: seed, requested device, CPU threads and split sizes."""
 
     seed: int
     device: str
     val_years: int
     test_years: int
+    num_threads: int = 4
 
 
 def load_train(root: Path | None = None) -> TrainConfig:
@@ -434,7 +459,20 @@ def load_train(root: Path | None = None) -> TrainConfig:
     if val_years < 1 or test_years < 1:
         raise ConfigError(f"{path}: val_years and test_years must be >= 1")
 
-    return TrainConfig(seed=seed, device=device, val_years=val_years, test_years=test_years)
+    try:
+        num_threads = int(raw.get("num_threads", 4))
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{path}: num_threads must be an integer") from exc
+    if num_threads < 1:
+        raise ConfigError(f"{path}: num_threads must be >= 1, got {num_threads}")
+
+    return TrainConfig(
+        seed=seed,
+        device=device,
+        val_years=val_years,
+        test_years=test_years,
+        num_threads=num_threads,
+    )
 
 
 @dataclass(frozen=True)
@@ -552,4 +590,241 @@ def load_model_config(path: Path, root: Path | None = None) -> ModelConfig:
         seed=seed,
         shap_max_rows=_as_int_or_none(raw.get("shap_max_rows"), "shap_max_rows", path),
         calibrate_bias=_as_bool(raw.get("calibrate_bias", False), "calibrate_bias", path),
+    )
+
+
+@dataclass(frozen=True)
+class DeepModelConfig:
+    """One sequence-model run (TASKS.md Phase 5).
+
+    Cross-checked against ``configs/features.yaml`` for targets/horizons and
+    ``configs/train.yaml`` for seeds/device defaults. ``targets`` empty means
+    every target from ``configs/features.yaml``. ``params`` holds only
+    architecture hyper-parameters (validated by ``resolve_architecture_params``).
+    """
+
+    model: str
+    name: str | None
+    targets: tuple[str, ...]
+    window_h: int
+    output: str
+    loss: str
+    huber_delta: float
+    batch_size: int
+    max_epochs: int
+    learning_rate: float
+    weight_decay: float
+    gradient_clip_norm: float | None
+    early_stopping_patience: int
+    early_stopping_min_delta: float
+    lr_scheduler: dict[str, Any]
+    num_threads: int
+    num_workers: int
+    max_train_windows: int | None
+    train_stride_h: int
+    shuffle: bool
+    params: dict[str, Any]
+    feature_groups: dict[str, bool]
+    seed: int | None
+
+    @property
+    def experiment_name(self) -> str:
+        """Grouping label for multi-seed comparison reports."""
+        return self.name or self.model
+
+
+def resolve_config_path(path: Path, root: Path | None = None) -> Path:
+    """Resolve a config path relative to the repository root when needed."""
+    base = Path(root) if root is not None else project_root()
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        candidate = base / candidate
+    return candidate
+
+
+def load_config_mapping(path: Path, root: Path | None = None) -> dict[str, Any]:
+    """Load a raw model-run YAML mapping without interpreting its model field."""
+    return load_yaml(resolve_config_path(path, root))
+
+
+def read_model_name(path: Path, root: Path | None = None) -> str:
+    """Return the ``model`` field from a model-run config."""
+    raw = load_config_mapping(path, root)
+    model = str(raw.get("model") or "").strip()
+    if not model:
+        raise ConfigError(f"{resolve_config_path(path, root)}: model is required")
+    return model
+
+
+def _as_optional_positive_int(value: Any, key: str, path: Path) -> int | None:
+    if value in (None, ""):
+        return None
+    number = _as_int(value, key, path)
+    if number < 1:
+        raise ConfigError(f"{path}: {key} must be >= 1 or null, got {number}")
+    return number
+
+
+def _parse_scheduler(value: Any, path: Path, *, default_t_max: int = 10) -> dict[str, Any]:
+    if value in (None, ""):
+        return {"type": "none"}
+    if isinstance(value, str):
+        value = {"type": value}
+    if not isinstance(value, dict):
+        raise ConfigError(f"{path}: lr_scheduler must be a mapping, got {value!r}")
+    kind = str(value.get("type") or "none").strip().lower()
+    if kind not in ("none", "plateau", "cosine"):
+        raise ConfigError(
+            f"{path}: lr_scheduler.type must be none, plateau or cosine, got {kind!r}"
+        )
+    if kind == "none":
+        return {"type": "none"}
+    if kind == "plateau":
+        factor = _as_float(value.get("factor", 0.5), "lr_scheduler.factor", path)
+        if not 0.0 < factor < 1.0:
+            raise ConfigError(f"{path}: lr_scheduler.factor must be in (0, 1), got {factor}")
+        patience = _as_int(value.get("patience", 2), "lr_scheduler.patience", path)
+        if patience < 0:
+            raise ConfigError(f"{path}: lr_scheduler.patience must be >= 0, got {patience}")
+        min_lr = _as_float(value.get("min_lr", 0.0), "lr_scheduler.min_lr", path)
+        if min_lr < 0:
+            raise ConfigError(f"{path}: lr_scheduler.min_lr must be >= 0, got {min_lr}")
+        return {
+            "type": "plateau",
+            "factor": factor,
+            "patience": patience,
+            "min_lr": min_lr,
+        }
+    t_max = _as_int(value.get("t_max", default_t_max), "lr_scheduler.t_max", path)
+    if t_max < 1:
+        raise ConfigError(f"{path}: lr_scheduler.t_max must be >= 1, got {t_max}")
+    eta_min = _as_float(value.get("eta_min", 0.0), "lr_scheduler.eta_min", path)
+    if eta_min < 0:
+        raise ConfigError(f"{path}: lr_scheduler.eta_min must be >= 0, got {eta_min}")
+    return {"type": "cosine", "t_max": t_max, "eta_min": eta_min}
+
+
+def load_deep_model_config(path: Path, root: Path | None = None) -> DeepModelConfig:
+    """Load and validate a sequence-model run config (``configs/gru_*.yaml``)."""
+    base = Path(root) if root is not None else project_root()
+    path = resolve_config_path(path, base)
+    raw = load_yaml(path)
+
+    model = str(raw.get("model") or "").strip()
+    if model not in SEQUENCE_MODELS:
+        raise ConfigError(f"{path}: model must be one of {list(SEQUENCE_MODELS)}, got {model!r}")
+
+    targets = tuple(str(t).strip() for t in raw.get("targets") or ())
+    unknown_targets = sorted(set(targets) - set(TARGETS))
+    if unknown_targets:
+        raise ConfigError(f"{path}: targets must be a subset of {list(TARGETS)}, got {targets}")
+
+    name_value = raw.get("name")
+    name = None if name_value in (None, "") else str(name_value).strip()
+    if name == "":
+        raise ConfigError(f"{path}: name must be a non-empty string or null")
+
+    window_h = _as_int(raw.get("window_h", 48), "window_h", path)
+    if not 1 <= window_h <= 168:
+        raise ConfigError(f"{path}: window_h must be in [1, 168] hours, got {window_h}")
+
+    output = str(raw.get("output") or "sigmoid").strip().lower()
+    if output not in OUTPUT_MODES:
+        raise ConfigError(f"{path}: output must be one of {list(OUTPUT_MODES)}, got {output!r}")
+
+    loss = str(raw.get("loss") or "l1").strip().lower()
+    if loss not in LOSSES:
+        raise ConfigError(f"{path}: loss must be one of {list(LOSSES)}, got {loss!r}")
+
+    huber_delta = _as_float(raw.get("huber_delta", 1.0), "huber_delta", path)
+    if huber_delta <= 0:
+        raise ConfigError(f"{path}: huber_delta must be > 0, got {huber_delta}")
+
+    batch_size = _as_int(raw.get("batch_size", 256), "batch_size", path)
+    max_epochs = _as_int(raw.get("max_epochs", 30), "max_epochs", path)
+    if batch_size < 1 or max_epochs < 1:
+        raise ConfigError(f"{path}: batch_size and max_epochs must be >= 1")
+
+    learning_rate = _as_float(raw.get("learning_rate", 1e-3), "learning_rate", path)
+    if learning_rate <= 0:
+        raise ConfigError(f"{path}: learning_rate must be > 0, got {learning_rate}")
+    weight_decay = _as_float(raw.get("weight_decay", 0.0), "weight_decay", path)
+    if weight_decay < 0:
+        raise ConfigError(f"{path}: weight_decay must be >= 0, got {weight_decay}")
+
+    clip_value = raw.get("gradient_clip_norm", 1.0)
+    if clip_value in (None, "", "null") or clip_value is None:
+        gradient_clip_norm = None
+    else:
+        gradient_clip_norm = _as_float(clip_value, "gradient_clip_norm", path)
+        if gradient_clip_norm <= 0:
+            raise ConfigError(
+                f"{path}: gradient_clip_norm must be > 0 or null, got {gradient_clip_norm}"
+            )
+
+    patience = _as_int(raw.get("early_stopping_patience", 5), "early_stopping_patience", path)
+    if patience < 1:
+        raise ConfigError(f"{path}: early_stopping_patience must be >= 1, got {patience}")
+    min_delta = _as_float(
+        raw.get("early_stopping_min_delta", 0.0), "early_stopping_min_delta", path
+    )
+    if min_delta < 0:
+        raise ConfigError(f"{path}: early_stopping_min_delta must be >= 0, got {min_delta}")
+
+    scheduler = _parse_scheduler(raw.get("lr_scheduler"), path, default_t_max=max_epochs)
+
+    train_defaults = load_train(base)
+    num_threads = _as_int(raw.get("num_threads", train_defaults.num_threads), "num_threads", path)
+    if num_threads < 1:
+        raise ConfigError(f"{path}: num_threads must be >= 1, got {num_threads}")
+    num_workers = _as_int(raw.get("num_workers", 0), "num_workers", path)
+    if num_workers < 0:
+        raise ConfigError(f"{path}: num_workers must be >= 0, got {num_workers}")
+    max_train_windows = _as_optional_positive_int(
+        raw.get("max_train_windows"), "max_train_windows", path
+    )
+    train_stride_h = _as_int(raw.get("train_stride_h", 1), "train_stride_h", path)
+    if train_stride_h < 1:
+        raise ConfigError(f"{path}: train_stride_h must be >= 1, got {train_stride_h}")
+    shuffle = _as_bool(raw.get("shuffle", True), "shuffle", path)
+
+    params = raw.get("params") or {}
+    if not isinstance(params, dict):
+        raise ConfigError(f"{path}: params must be a mapping, got {params!r}")
+    try:
+        resolved_params = resolve_architecture_params(model, params)
+    except ValueError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+
+    feature_groups = _as_feature_overrides(raw.get("feature_groups"), path)
+
+    seed_value = raw.get("seed")
+    seed = None if seed_value is None else _as_int(seed_value, "seed", path)
+    if seed is not None and not 0 <= seed < 2**32:
+        raise ConfigError(f"{path}: seed must be in [0, 2**32), got {seed}")
+
+    return DeepModelConfig(
+        model=model,
+        name=name,
+        targets=targets,
+        window_h=window_h,
+        output=output,
+        loss=loss,
+        huber_delta=huber_delta,
+        batch_size=batch_size,
+        max_epochs=max_epochs,
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        gradient_clip_norm=gradient_clip_norm,
+        early_stopping_patience=patience,
+        early_stopping_min_delta=min_delta,
+        lr_scheduler=scheduler,
+        num_threads=num_threads,
+        num_workers=num_workers,
+        max_train_windows=max_train_windows,
+        train_stride_h=train_stride_h,
+        shuffle=shuffle,
+        params=resolved_params,
+        feature_groups=feature_groups,
+        seed=seed,
     )
