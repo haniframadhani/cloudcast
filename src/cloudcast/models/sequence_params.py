@@ -11,7 +11,7 @@ from typing import Any
 
 SEQUENCE_MODELS = ("gru", "lstm", "tcn", "transformer")
 OUTPUT_MODES = ("sigmoid", "clip")
-LOSSES = ("l1", "huber", "mse")
+LOSSES = ("l1", "huber", "mse", "pinball")
 
 # Defaults for the architecture-specific ``params`` mapping.
 SHARED_PARAM_DEFAULTS: dict[str, Any] = {

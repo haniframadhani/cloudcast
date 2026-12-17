@@ -31,6 +31,7 @@ from cloudcast.models.checkpoint import (
     load_checkpoint,
     save_checkpoint,
 )
+from cloudcast.models.dependencies import MissingDependencyError
 from cloudcast.models.sequence import (
     SequenceError,
     build_sequence_model,
@@ -40,6 +41,11 @@ from cloudcast.models.sequence import (
 )
 from cloudcast.models.sequence_bundle import SequenceModelBundle
 from cloudcast.models.split import Split, chronological_split
+from cloudcast.probabilistic import (
+    probabilistic_block,
+    probabilistic_markdown_lines,
+    quantile_columns,
+)
 from cloudcast.utils.config import (
     DeepModelConfig,
     FeaturesConfig,
@@ -57,9 +63,11 @@ from cloudcast.utils.metrics import (
     bias,
     mae,
     per_horizon_report,
+    quantile_column,
     rmse,
     slice_report,
 )
+from cloudcast.utils.plots import generate_calibration_plots
 from cloudcast.utils.repro import git_hash, unique_run_id
 from cloudcast.utils.seeding import set_seed
 
@@ -158,6 +166,8 @@ def _fingerprint(ctx: SequenceContext, data: SequenceData, seed: int) -> str:
         "splits": ctx.split.boundaries(),
         "seed": int(seed),
     }
+    if ctx.model.quantiles:
+        payload["quantiles"] = list(ctx.model.quantiles)
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -261,6 +271,13 @@ def _move_batch(batch, device: str):
     return tuple(item.to(device=device) for item in batch)
 
 
+def _median_quantile_index(levels: tuple[float, ...]) -> int:
+    for index, level in enumerate(levels):
+        if abs(float(level) - 0.5) <= 1e-9:
+            return index
+    raise SequenceError("quantiles must include 0.5 for the point forecast")
+
+
 def _evaluate_loss_and_mae(
     torch,
     model,
@@ -273,6 +290,7 @@ def _evaluate_loss_and_mae(
     loss_count = 0.0
     abs_sum = 0.0
     abs_count = 0.0
+    median_index = _median_quantile_index(config.quantiles) if config.quantiles else None
     with torch.no_grad():
         for batch in loader:
             x, target_features, y, mask = _move_batch(batch, device)
@@ -287,10 +305,12 @@ def _evaluate_loss_and_mae(
                 mask,
                 loss=config.loss,
                 huber_delta=config.huber_delta,
+                quantile_levels=config.quantiles or None,
             )
             loss_sum += float(loss.detach().cpu()) * count
             loss_count += count
-            clipped = prediction.clamp(0.0, 100.0)
+            point = prediction[..., median_index] if median_index is not None else prediction
+            clipped = point.clamp(0.0, 100.0)
             abs_sum += float(((clipped - y).abs() * mask_f).sum().detach().cpu())
             abs_count += count
     if loss_count <= 0.0:
@@ -319,10 +339,12 @@ def _predict_dataset(
             ys.append(y.detach().cpu().numpy())
             masks.append(mask.detach().cpu().numpy())
     if not preds:
+        point_shape = (0, len(dataset.target_names), len(dataset.horizons))
+        pred_shape = (*point_shape, len(config.quantiles)) if config.quantiles else point_shape
         return (
-            np.zeros((0, len(dataset.target_names), len(dataset.horizons)), dtype=np.float32),
-            np.zeros((0, len(dataset.target_names), len(dataset.horizons)), dtype=np.float32),
-            np.zeros((0, len(dataset.target_names), len(dataset.horizons)), dtype=bool),
+            np.zeros(pred_shape, dtype=np.float32),
+            np.zeros(point_shape, dtype=np.float32),
+            np.zeros(point_shape, dtype=bool),
         )
     return (
         np.concatenate(preds, axis=0),
@@ -338,22 +360,38 @@ def _prediction_frames(
     labels: np.ndarray,
     masks: np.ndarray,
     split_name: str,
+    quantile_levels: tuple[float, ...] = (),
 ) -> pd.DataFrame:
-    """Convert aligned model outputs to the Phase 4 predictions DataFrame shape."""
+    """Convert aligned model outputs to the Phase 4 predictions DataFrame shape.
+
+    Quantile runs add ``y_q<level>`` columns and use the median quantile as
+    ``y_pred``; point runs keep the exact original column set.
+    """
     n_samples = len(dataset.issue_positions)
     n_horizons = len(data.horizons)
+    levels = tuple(float(level) for level in quantile_levels)
+    base_columns = [
+        "issue_time",
+        "target_time",
+        "horizon_h",
+        "y_true",
+        "y_pred",
+        "split",
+        "target",
+    ]
+    q_columns = quantile_columns(levels)
     if n_samples == 0:
-        return pd.DataFrame(
-            columns=[
-                "issue_time",
-                "target_time",
-                "horizon_h",
-                "y_true",
-                "y_pred",
-                "split",
-                "target",
-            ]
-        )
+        return pd.DataFrame(columns=base_columns + q_columns)
+    if levels:
+        if predictions.ndim != 4 or predictions.shape[-1] != len(levels):
+            raise SequenceError(
+                f"quantile predictions must have shape (batch, targets, horizons, {len(levels)})"
+            )
+        median_index = _median_quantile_index(levels)
+    else:
+        if predictions.ndim != 3:
+            raise SequenceError("point predictions must have shape (batch, targets, horizons)")
+        median_index = -1
     positions = np.asarray(dataset.issue_positions, dtype=np.int64)
     horizon_values = np.asarray(data.horizons, dtype=np.int64)
     issue_idx = np.repeat(positions, n_horizons)
@@ -368,31 +406,26 @@ def _prediction_frames(
         if not valid.any():
             continue
         rows = np.flatnonzero(valid)
-        frames.append(
-            pd.DataFrame(
-                {
-                    "issue_time": pd.DatetimeIndex(time_index[issue_idx[rows]]),
-                    "target_time": pd.DatetimeIndex(time_index[target_pos[rows]]),
-                    "horizon_h": horizon_values[horizon_idx[rows]],
-                    "y_true": labels[:, target_index, :].reshape(-1)[rows],
-                    "y_pred": predictions[:, target_index, :].reshape(-1)[rows],
-                    "split": split_name,
-                    "target": target_name,
-                }
-            )
-        )
+        if levels:
+            point_prediction = predictions[:, target_index, :, median_index].reshape(-1)
+        else:
+            point_prediction = predictions[:, target_index, :].reshape(-1)
+        payload: dict[str, Any] = {
+            "issue_time": pd.DatetimeIndex(time_index[issue_idx[rows]]),
+            "target_time": pd.DatetimeIndex(time_index[target_pos[rows]]),
+            "horizon_h": horizon_values[horizon_idx[rows]],
+            "y_true": labels[:, target_index, :].reshape(-1)[rows],
+            "y_pred": point_prediction[rows],
+            "split": split_name,
+            "target": target_name,
+        }
+        for quantile_index, level in enumerate(levels):
+            payload[quantile_column(level)] = predictions[
+                :, target_index, :, quantile_index
+            ].reshape(-1)[rows]
+        frames.append(pd.DataFrame(payload))
     if not frames:
-        return pd.DataFrame(
-            columns=[
-                "issue_time",
-                "target_time",
-                "horizon_h",
-                "y_true",
-                "y_pred",
-                "split",
-                "target",
-            ]
-        )
+        return pd.DataFrame(columns=base_columns + q_columns)
     return pd.concat(frames, ignore_index=True)
 
 
@@ -423,7 +456,7 @@ def _metrics_for(
             wide = wide[[f"h_{horizon}" for horizon in ctx.horizons]].sort_index()
             actual = ctx.table[target]
             per_horizon = per_horizon_report(wide, actual)
-            split_report[target] = {
+            split_block_report: dict[str, Any] = {
                 "per_horizon": per_horizon.to_dict(orient="records"),
                 "overall": {
                     "mae": mae(actual.reindex(block["target_time"]), block["y_pred"]),
@@ -436,6 +469,13 @@ def _metrics_for(
                     for key, frame in slice_report(wide, actual, timezone).items()
                 },
             }
+            if ctx.model.quantiles:
+                probabilistic = probabilistic_block(
+                    block, "quantile", quantiles=ctx.model.quantiles
+                )
+                if probabilistic is not None:
+                    split_block_report["probabilistic"] = probabilistic
+            split_report[target] = split_block_report
         report[split_name] = split_report
     # Reorient to target -> split -> report, matching Phase 4 metrics.json.
     by_target: dict[str, Any] = {}
@@ -485,6 +525,11 @@ def _render_metrics_md(metrics: dict[str, Any]) -> str:
         f"Splits: `{json.dumps(metrics['splits'])}`",
         f"Window: {metrics.get('window_h')} h · output: `{metrics.get('output')}` · "
         f"loss: `{metrics.get('loss')}`",
+        *(
+            [f"Task: `quantile` · quantiles: `{metrics.get('quantiles')}`"]
+            if metrics.get("quantiles")
+            else []
+        ),
         "",
         "Validation was used for early stopping and LR scheduling; "
         "**test is the honest hold-out**.",
@@ -492,9 +537,11 @@ def _render_metrics_md(metrics: dict[str, Any]) -> str:
     ]
     training = metrics.get("training", {})
     if training:
+        best_mae = training.get("best_val_mae")
+        best_mae_text = f"{float(best_mae):.3f}" if best_mae is not None else "n/a"
         lines.append(
             f"Training: {training.get('epochs_run')} epoch(s), best epoch "
-            f"{training.get('best_epoch')}, best val MAE {training.get('best_val_mae'):.3f}, "
+            f"{training.get('best_epoch')}, best val MAE {best_mae_text}, "
             f"early_stopped={training.get('early_stopped')}, "
             f"{training.get('parameter_count')} parameters."
         )
@@ -513,6 +560,24 @@ def _render_metrics_md(metrics: dict[str, Any]) -> str:
                 row["horizon_h"]: round(row["mae"], 2) for row in block[split_name]["per_horizon"]
             }
             lines.append(f"  - MAE/h: {per_horizon}")
+            probabilistic = block[split_name].get("probabilistic")
+            if probabilistic is not None:
+                lines.extend(
+                    probabilistic_markdown_lines(
+                        target,
+                        split_name,
+                        probabilistic,
+                        metrics.get("task", "regression"),
+                    )
+                )
+        lines.append("")
+    for warning in metrics.get("warnings") or []:
+        lines.append(f"- Warning: {warning}")
+    if metrics.get("warnings"):
+        lines.append("")
+    if metrics.get("plots"):
+        lines.append("Calibration plots:")
+        lines.extend(f"- `{path}`" for path in metrics["plots"])
         lines.append("")
     lines.append(
         "Next: run `python -m cloudcast evaluate --site "
@@ -666,6 +731,7 @@ def run_sequence_training(
         target_feature_dim=len(data.target_feature_names),
         params=config.params,
         output_mode=config.output,
+        quantile_levels=config.quantiles or None,
     )
     parameter_count = count_parameters(model)
     model.to(device=resolved_device)
@@ -679,6 +745,9 @@ def run_sequence_training(
     start_epoch = 0
     best_epoch: int | None = None
     best_val_mae = float("inf")
+    best_val_loss = float("inf")
+    best_val_score = float("inf")
+    selection_metric = "val_loss" if config.quantiles else "val_mae"
     patience = 0
     history: list[dict[str, Any]] = []
     early_stopped = False
@@ -705,6 +774,12 @@ def run_sequence_training(
         best_epoch = payload.get("best_epoch")
         if payload.get("best_val_mae") is not None:
             best_val_mae = float(payload["best_val_mae"])
+        if payload.get("best_val_loss") is not None:
+            best_val_loss = float(payload["best_val_loss"])
+        if payload.get("best_val_score") is not None:
+            best_val_score = float(payload["best_val_score"])
+        elif not config.quantiles and payload.get("best_val_mae") is not None:
+            best_val_score = float(payload["best_val_mae"])
         patience = int(payload.get("patience", 0))
         history = list(payload.get("history") or [])
 
@@ -733,6 +808,7 @@ def run_sequence_training(
                 mask,
                 loss=config.loss,
                 huber_delta=config.huber_delta,
+                quantile_levels=config.quantiles or None,
             )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -747,13 +823,16 @@ def run_sequence_training(
         val_stats = _evaluate_loss_and_mae(torch, model, val_loader, resolved_device, config)
         val_loss = float(val_stats["loss"])
         val_mae = float(val_stats["mae"])
+        score = val_loss if selection_metric == "val_loss" else val_mae
         if scheduler is not None:
             if config.lr_scheduler.get("type") == "plateau":
-                scheduler.step(val_mae)
+                scheduler.step(score)
             else:
                 scheduler.step()
-        improved = val_mae < best_val_mae - float(config.early_stopping_min_delta)
+        improved = score < best_val_score - float(config.early_stopping_min_delta)
         if improved:
+            best_val_score = score
+            best_val_loss = val_loss
             best_val_mae = val_mae
             best_epoch = epoch
             patience = 0
@@ -765,6 +844,8 @@ def run_sequence_training(
             "train_loss": train_loss,
             "val_loss": val_loss,
             "val_mae": val_mae,
+            "selection_metric": selection_metric,
+            "selection_score": score,
             "lr": lr_used,
             "seconds": seconds,
             "improved": bool(improved),
@@ -783,6 +864,9 @@ def run_sequence_training(
             "epoch": epoch,
             "best_epoch": best_epoch,
             "best_val_mae": best_val_mae,
+            "best_val_loss": best_val_loss if np.isfinite(best_val_loss) else None,
+            "best_val_score": best_val_score if np.isfinite(best_val_score) else None,
+            "selection_metric": selection_metric,
             "patience": patience,
             "history": history,
             "scheduler": scheduler,
@@ -807,7 +891,15 @@ def run_sequence_training(
     for split_name, dataset in (("val", val_dataset), ("test", test_dataset)):
         preds, labels, masks = _predict_dataset(torch, model, dataset, config, resolved_device)
         prediction_frames.append(
-            _prediction_frames(data, dataset, preds, labels, masks, split_name)
+            _prediction_frames(
+                data,
+                dataset,
+                preds,
+                labels,
+                masks,
+                split_name,
+                config.quantiles,
+            )
         )
     predictions = pd.concat(prediction_frames, ignore_index=True)
     target_metrics = _metrics_for(ctx, predictions, SPLIT_NAMES)
@@ -818,6 +910,8 @@ def run_sequence_training(
         "run_id": run_id,
         "model": config.model,
         "experiment_name": config.experiment_name,
+        "task": "quantile" if config.quantiles else "regression",
+        "quantiles": list(config.quantiles),
         "source": ctx.source,
         "device": resolved_device,
         "threads": int(config.num_threads),
@@ -842,7 +936,10 @@ def run_sequence_training(
             "epochs_run": len(history),
             "epochs_this_call": epochs_run_this_call,
             "best_epoch": best_epoch,
+            "selection_metric": selection_metric,
+            "best_val_score": best_val_score if np.isfinite(best_val_score) else None,
             "best_val_mae": best_val_mae if np.isfinite(best_val_mae) else None,
+            "best_val_loss": best_val_loss if np.isfinite(best_val_loss) else None,
             "early_stopped": bool(early_stopped),
             "last_train_loss": last_record.get("train_loss"),
             "last_val_loss": last_record.get("val_loss"),
@@ -853,6 +950,14 @@ def run_sequence_training(
         },
         "target_metrics": target_metrics,
     }
+    warnings: list[str] = []
+    try:
+        plot_paths = generate_calibration_plots(metrics, run_dir / "plots", metrics["task"])
+    except MissingDependencyError as exc:
+        plot_paths = []
+        warnings.append(str(exc))
+    metrics["plots"] = [str(Path(path).relative_to(run_dir)) for path in plot_paths]
+    metrics["warnings"] = warnings
     write_sequence_experiment(
         ctx,
         data,
@@ -882,6 +987,8 @@ def run_sequence_training(
         },
         metadata={
             "run_id": run_id,
+            "task": metrics["task"],
+            "quantiles": list(config.quantiles),
             "source": ctx.source,
             "seed": run_seed,
             "purge_gap_h": ctx.features.purge_gap_h,
@@ -893,6 +1000,7 @@ def run_sequence_training(
         },
         model=model,
         device=resolved_device,
+        quantile_levels=config.quantiles,
     )
     bundle.save(models_dir)
     metrics["bundle_dir"] = str(models_dir)

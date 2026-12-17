@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -12,6 +14,9 @@ import pytest
 from cloudcast.features.windows import build_sequence_data
 from cloudcast.models.sequence import SequenceError
 from cloudcast.train_sequence import (
+    _fingerprint,
+    _metrics_for,
+    _prediction_frames,
     _render_metrics_md,
     _resolve_resume,
     load_sequence_context,
@@ -242,6 +247,197 @@ def test_write_sequence_experiment_writes_the_record(repo: Path, tmp_path: Path)
     assert "output `sigmoid`" in paths["notes"].read_text()
     loaded = json.loads(paths["metrics_json"].read_text())
     assert loaded["target_metrics"]["cloud_cover"]["test"]["overall"]["mae"] == 10.0
+
+
+def test_prediction_frames_quantile_and_point_shapes() -> None:
+    index = pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC")
+    data = SimpleNamespace(table_index=index, horizons=(1, 2), target_names=("cloud_cover",))
+    dataset = SimpleNamespace(issue_positions=np.array([0, 1], dtype=np.int64))
+    labels = np.array([[[50.0, 60.0]], [[70.0, 80.0]]], dtype=np.float32)
+    masks = np.ones((2, 1, 2), dtype=bool)
+    base_columns = [
+        "issue_time",
+        "target_time",
+        "horizon_h",
+        "y_true",
+        "y_pred",
+        "split",
+        "target",
+    ]
+    point = np.array([[[48.0, 58.0]], [[68.0, 78.0]]], dtype=np.float32)
+    point_frame = _prediction_frames(data, dataset, point, labels, masks, "val")
+    assert list(point_frame.columns) == base_columns
+    assert point_frame["y_pred"].tolist() == [48.0, 58.0, 68.0, 78.0]
+    assert point_frame["horizon_h"].tolist() == [1, 2, 1, 2]
+    assert list(point_frame["target_time"]) == [index[1], index[2], index[2], index[3]]
+
+    levels = (0.1, 0.5, 0.9)
+    quantiles = np.stack(
+        [
+            np.array([[40.0, 48.0, 56.0], [50.0, 58.0, 66.0]]),
+            np.array([[60.0, 68.0, 76.0], [70.0, 78.0, 86.0]]),
+        ]
+    )[:, None, :, :]
+    frame = _prediction_frames(
+        data, dataset, quantiles, labels, masks, "val", quantile_levels=levels
+    )
+    assert list(frame.columns) == base_columns + ["y_q10", "y_q50", "y_q90"]
+    assert frame["y_pred"].tolist() == [48.0, 58.0, 68.0, 78.0]
+    assert frame["y_q10"].tolist() == [40.0, 50.0, 60.0, 70.0]
+    assert frame["y_q50"].tolist() == [48.0, 58.0, 68.0, 78.0]
+    assert frame["y_q90"].tolist() == [56.0, 66.0, 76.0, 86.0]
+
+    empty_dataset = SimpleNamespace(issue_positions=np.zeros(0, dtype=np.int64))
+    empty_point = _prediction_frames(
+        data,
+        empty_dataset,
+        np.zeros((0, 1, 2)),
+        np.zeros((0, 1, 2)),
+        np.zeros((0, 1, 2), dtype=bool),
+        "val",
+    )
+    assert list(empty_point.columns) == base_columns
+    empty_q = _prediction_frames(
+        data,
+        empty_dataset,
+        np.zeros((0, 1, 2, 3)),
+        np.zeros((0, 1, 2)),
+        np.zeros((0, 1, 2), dtype=bool),
+        "val",
+        quantile_levels=levels,
+    )
+    assert list(empty_q.columns) == base_columns + ["y_q10", "y_q50", "y_q90"]
+
+    with pytest.raises(SequenceError, match="quantile predictions must have shape"):
+        _prediction_frames(data, dataset, point, labels, masks, "val", quantile_levels=levels)
+    with pytest.raises(SequenceError, match="point predictions must have shape"):
+        _prediction_frames(data, dataset, quantiles, labels, masks, "val")
+
+
+def test_sequence_metrics_attach_probabilistic_block_for_quantiles() -> None:
+    index = pd.date_range("2024-01-01", periods=4, freq="h", tz="UTC")
+    table = pd.DataFrame({"cloud_cover": [50.0, 60.0, 70.0, 80.0]}, index=index)
+    ctx = SimpleNamespace(
+        site=SimpleNamespace(timezone="UTC"),
+        targets=("cloud_cover",),
+        table=table,
+        horizons=(1,),
+        model=SimpleNamespace(quantiles=(0.1, 0.5, 0.9)),
+    )
+    frame = pd.DataFrame(
+        {
+            "issue_time": [index[0], index[1]],
+            "target_time": [index[1], index[2]],
+            "horizon_h": [1, 1],
+            "y_true": [60.0, 70.0],
+            "y_pred": [58.0, 68.0],
+            "y_q10": [50.0, 60.0],
+            "y_q50": [58.0, 68.0],
+            "y_q90": [66.0, 76.0],
+            "split": ["val", "val"],
+            "target": ["cloud_cover", "cloud_cover"],
+        }
+    )
+    report = _metrics_for(ctx, frame, ("val",))
+    probabilistic = report["cloud_cover"]["val"]["probabilistic"]
+    assert probabilistic["levels"] == [0.1, 0.5, 0.9]
+    assert probabilistic["crps"] is not None
+    assert probabilistic["by_horizon"]["1"]["n"] == 2
+
+    point_ctx = SimpleNamespace(**{**ctx.__dict__, "model": SimpleNamespace(quantiles=())})
+    point_frame = frame.drop(columns=["y_q10", "y_q50", "y_q90"])
+    point_report = _metrics_for(point_ctx, point_frame, ("val",))
+    assert "probabilistic" not in point_report["cloud_cover"]["val"]
+
+
+def test_fingerprint_quantiles_only_affect_quantile_runs() -> None:
+    split_boundaries = {"train": ["2020-01-01", "2021-01-01"], "val": [], "test": []}
+    data = SimpleNamespace(
+        target_names=("cloud_cover",),
+        horizons=(1, 2),
+        window_h=8,
+        channel_names=("a", "b"),
+        target_feature_names=("f",),
+    )
+
+    def make_ctx(quantiles):
+        return SimpleNamespace(
+            site=SimpleNamespace(site_id="test_site"),
+            model=SimpleNamespace(
+                model="gru",
+                params={"hidden_size": 8},
+                output="sigmoid",
+                loss="l1",
+                huber_delta=1.0,
+                quantiles=quantiles,
+            ),
+            source="era5",
+            split=SimpleNamespace(boundaries=lambda: split_boundaries),
+        )
+
+    point = _fingerprint(make_ctx(()), data, 0)
+    payload = {
+        "site_id": "test_site",
+        "model": "gru",
+        "params": {"hidden_size": 8},
+        "output": "sigmoid",
+        "loss": "l1",
+        "huber_delta": 1.0,
+        "targets": ["cloud_cover"],
+        "horizons": [1, 2],
+        "window_h": 8,
+        "channels": ["a", "b"],
+        "target_features": ["f"],
+        "source": "era5",
+        "splits": split_boundaries,
+        "seed": 0,
+    }
+    expected_point = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+    assert point == expected_point
+    quantile = _fingerprint(make_ctx((0.1, 0.5, 0.9)), data, 0)
+    assert quantile != point
+    assert quantile == _fingerprint(make_ctx((0.1, 0.5, 0.9)), data, 0)
+
+
+def test_render_metrics_md_includes_quantile_probabilistic_lines() -> None:
+    metrics = {
+        "model": "gru",
+        "site_id": "test_site",
+        "run_id": "run_1",
+        "source": "era5",
+        "device": "cpu",
+        "git_hash": "nogit",
+        "splits": {},
+        "horizons_h": [1],
+        "targets": ["cloud_cover"],
+        "window_h": 8,
+        "output": "sigmoid",
+        "loss": "pinball",
+        "task": "quantile",
+        "quantiles": [0.1, 0.5, 0.9],
+        "target_metrics": {
+            "cloud_cover": {
+                "test": {
+                    "overall": {"mae": 10.0, "rmse": 12.0, "bias": 0.0, "n": 10},
+                    "per_horizon": [
+                        {"horizon_h": 1, "mae": 9.0, "rmse": 11.0, "bias": 0.0, "n": 10}
+                    ],
+                    "probabilistic": {
+                        "levels": [0.1, 0.5, 0.9],
+                        "crps": 4.0,
+                        "pinball": {"0.1": 1.0, "0.5": 2.0, "0.9": 1.0},
+                        "coverage_80": 0.8,
+                        "mean_width_80": 30.0,
+                        "coverage_by_level": {"0.1": 0.1, "0.5": 0.5, "0.9": 0.9},
+                    },
+                }
+            }
+        },
+    }
+    text = _render_metrics_md(metrics)
+    assert "Task: `quantile`" in text
+    assert "CRPS 4.000" in text
+    assert "80% coverage 0.800" in text
 
 
 def test_render_metrics_md_handles_missing_optional_fields() -> None:

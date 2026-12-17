@@ -194,6 +194,12 @@ def _restore_optimizer(
                 entry[name] = value.to(device=device)
 
 
+def _finite_or_none(value: float | None) -> float | None:
+    if value is None or not np.isfinite(value):
+        return None
+    return float(value)
+
+
 def save_checkpoint(
     path: Path,
     model: Any,
@@ -202,6 +208,9 @@ def save_checkpoint(
     epoch: int,
     best_epoch: int | None = None,
     best_val_mae: float | None = None,
+    best_val_loss: float | None = None,
+    best_val_score: float | None = None,
+    selection_metric: str | None = None,
     patience: int = 0,
     history: list[dict[str, Any]] | None = None,
     scheduler: Any | None = None,
@@ -230,9 +239,10 @@ def save_checkpoint(
         "checkpoint_version": CHECKPOINT_VERSION,
         "epoch": int(epoch),
         "best_epoch": None if best_epoch is None else int(best_epoch),
-        "best_val_mae": None
-        if best_val_mae is None or not np.isfinite(best_val_mae)
-        else float(best_val_mae),
+        "best_val_mae": _finite_or_none(best_val_mae),
+        "best_val_loss": _finite_or_none(best_val_loss),
+        "best_val_score": _finite_or_none(best_val_score),
+        "selection_metric": selection_metric,
         "patience": int(patience),
         "history": _to_jsonable(list(history or [])),
         "scheduler_state": _to_jsonable(scheduler.state_dict() if scheduler is not None else None),

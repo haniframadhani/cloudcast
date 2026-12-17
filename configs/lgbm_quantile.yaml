@@ -1,0 +1,32 @@
+# LightGBM quantile regression (TASKS.md T6.1; T6.3 acceptance on 10/50/90).
+# Human-run: python -m cloudcast train --site <site_id> --config configs/lgbm_quantile.yaml
+# One LightGBM booster per (target, horizon, quantile); q=0.5 is also `y_pred`.
+model: lightgbm
+name: lgbm_quantile
+task: quantile
+quantiles: [0.1, 0.5, 0.9]        # 10/50/90 -> 80% interval from q10-q90
+targets: [cloud_cover]           # set `targets: []` for all cloud layers
+multi_horizon: per_horizon
+params:
+  learning_rate: 0.05
+  num_leaves: 31
+  min_data_in_leaf: 100
+  feature_fraction: 0.8
+  bagging_fraction: 0.8
+  bagging_freq: 1
+  lambda_l2: 1.0
+  num_threads: 4
+  deterministic: true
+  force_col_wise: true
+  # objective=quantile, alpha=<level>, metric=quantile are set by the trainer.
+num_boost_round: 1200
+early_stopping_rounds: 100
+max_train_rows: null
+importance_type: gain
+shap_max_rows: null
+
+search:
+  enabled: false                 # validation-only search is regression-only
+
+seed: 0
+feature_groups: {}

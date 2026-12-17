@@ -178,6 +178,68 @@ def test_sequence_bundle_round_trip_and_integrity(tmp_path: Path) -> None:
 
 
 @pytest.mark.needs_run
+def test_quantile_sequence_bundle_round_trip_and_legacy_point_payload(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    from cloudcast.models.sequence import build_sequence_model
+
+    levels = (0.1, 0.5, 0.9)
+    params = {"hidden_size": 4, "head_hidden": 4, "horizon_embedding": 2, "dropout": 0.0}
+    model = build_sequence_model(
+        "gru",
+        input_channels=2,
+        num_targets=1,
+        horizons=(1, 3),
+        target_feature_dim=1,
+        params=params,
+        output_mode="clip",
+        quantile_levels=levels,
+    )
+    scaler = WindowScaler(
+        channel_names=("a", "b"),
+        impute=(0.0, 0.0),
+        mean=(1.0, 2.0),
+        scale=(2.0, 4.0),
+    )
+    bundle = SequenceModelBundle(
+        model_kind="gru",
+        arch_params=params,
+        output_mode="clip",
+        window_h=4,
+        channel_names=("a", "b"),
+        target_feature_names=("target_hour_sin",),
+        target_names=("cloud_cover",),
+        horizons=(1, 3),
+        scaler=scaler,
+        site={"site_id": "test_site"},
+        metadata={"run_id": "run_q"},
+        model=model,
+        device="cpu",
+        quantile_levels=levels,
+    )
+    path = bundle.save(tmp_path / "q")
+    payload = json.loads((path / BUNDLE_FILE).read_text())
+    assert payload["quantile_levels"] == [0.1, 0.5, 0.9]
+    windows = np.arange(24, dtype=np.float32).reshape(2, 4, 3)[:, :, :2]
+    target_features = np.zeros((2, 2, 1), dtype=np.float32)
+    expected = bundle.predict(windows, target_features)
+    assert expected.shape == (2, 1, 2, 3)
+    assert expected.min() >= 0.0 and expected.max() <= 100.0
+    assert np.all(np.diff(expected, axis=-1) >= 0.0)
+    loaded = SequenceModelBundle.load(path, expected_site_id="test_site")
+    assert loaded.quantile_levels == levels
+    np.testing.assert_allclose(loaded.predict(windows, target_features), expected, atol=1e-6)
+
+    point_path = _tiny_bundle("sigmoid").save(tmp_path / "p")
+    point_payload = json.loads((point_path / BUNDLE_FILE).read_text())
+    point_payload.pop("quantile_levels")
+    (point_path / BUNDLE_FILE).write_text(json.dumps(point_payload), encoding="utf-8")
+    point_loaded = SequenceModelBundle.load(point_path, expected_site_id="test_site")
+    assert point_loaded.quantile_levels == ()
+    assert point_loaded.predict(windows, target_features).shape == (2, 1, 2)
+
+
+@pytest.mark.needs_run
 def test_clip_output_mode_predictions_are_clipped(tmp_path: Path) -> None:
     pytest.importorskip("torch")
     pytest.importorskip("safetensors")

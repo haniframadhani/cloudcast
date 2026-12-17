@@ -71,6 +71,22 @@ def test_model_builder_validates_arguments_before_importing_torch() -> None:
         build_sequence_model("gru", **{**kwargs, "target_feature_dim": -1})
 
 
+def test_model_builder_validates_quantile_levels_before_importing_torch(monkeypatch) -> None:
+    monkeypatch.setitem(sys.modules, "torch", None)
+    kwargs = {
+        "input_channels": 3,
+        "num_targets": 1,
+        "horizons": (1, 3),
+        "target_feature_dim": 2,
+    }
+    with pytest.raises(SequenceError, match="include 0.5"):
+        build_sequence_model("gru", quantile_levels=(0.1, 0.9), **kwargs)
+    with pytest.raises(SequenceError, match="strictly increasing"):
+        build_sequence_model("gru", quantile_levels=(0.9, 0.5, 0.1), **kwargs)
+    with pytest.raises(SequenceError, match="strictly inside"):
+        build_sequence_model("gru", quantile_levels=(0.0, 0.5, 0.9), **kwargs)
+
+
 @pytest.mark.needs_run
 @pytest.mark.parametrize("model_kind", SEQUENCE_MODELS)
 def test_each_architecture_forward_backward_shapes(model_kind: str) -> None:
@@ -152,6 +168,64 @@ def test_masked_loss_ignores_masked_entries_and_handles_empty_mask() -> None:
         masked_loss(prediction, target, mask, loss="l2")
     with pytest.raises(SequenceError, match="huber_delta"):
         masked_loss(prediction, target, mask, loss="huber", huber_delta=0.0)
+
+
+@pytest.mark.needs_run
+def test_quantile_forward_sorts_clips_and_pinball_loss() -> None:
+    pytest.importorskip("torch")
+    torch, _, _ = require_torch()
+    torch.manual_seed(0)
+    levels = (0.1, 0.5, 0.9)
+    model = build_sequence_model(
+        "gru",
+        input_channels=3,
+        num_targets=2,
+        horizons=(1, 3),
+        target_feature_dim=2,
+        params=SMALL_PARAMS["gru"],
+        output_mode="clip",
+        quantile_levels=levels,
+    )
+    x = torch.randn(4, 8, 3)
+    target_features = torch.randn(4, 2, 2)
+    prediction = model(x, target_features)
+    assert prediction.shape == (4, 2, 2, 3)
+    assert torch.isfinite(prediction).all()
+    y = 100.0 * torch.rand(4, 2, 2)
+    mask = torch.ones(4, 2, 2, dtype=torch.bool)
+    loss = masked_loss(prediction, y, mask, loss="pinball", quantile_levels=levels)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert any(parameter.grad is not None for parameter in model.parameters())
+
+    known_pred = torch.tensor([[[[1.0, 2.0, 3.0]]]], requires_grad=True)
+    known_y = torch.tensor([[[2.0]]])
+    known_mask = torch.ones(1, 1, 1, dtype=torch.bool)
+    known = masked_loss(known_pred, known_y, known_mask, loss="pinball", quantile_levels=levels)
+    assert float(known) == pytest.approx((0.1 + 0.0 + 0.1) / 3.0)
+    empty = masked_loss(
+        known_pred,
+        torch.tensor([[[100.0]]]),
+        torch.zeros(1, 1, 1, dtype=torch.bool),
+        loss="pinball",
+        quantile_levels=levels,
+    )
+    assert float(empty) == 0.0
+
+    with torch.no_grad():
+        model.head[-1].bias.fill_(500.0)
+    clipped = model.predict_percent(x, target_features)
+    assert float(clipped.min()) >= 0.0
+    assert float(clipped.max()) <= 100.0
+    assert bool(((clipped[..., 1:] - clipped[..., :-1]) >= 0).all())
+
+    point_prediction = torch.zeros(4, 2, 2)
+    with pytest.raises(SequenceError, match="requires quantile_levels"):
+        masked_loss(point_prediction, y, mask, loss="pinball")
+    with pytest.raises(SequenceError, match="pinball loss expects prediction of shape"):
+        masked_loss(prediction[..., 0], y, mask, loss="pinball", quantile_levels=levels)
+    with pytest.raises(SequenceError, match="quantile_levels require loss: pinball"):
+        masked_loss(point_prediction, y, mask, loss="l1", quantile_levels=levels)
 
 
 @pytest.mark.needs_run

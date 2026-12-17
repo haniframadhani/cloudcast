@@ -4,20 +4,25 @@ Forecast future cloud cover (total and low/mid/high layers, in %) for a point
 location from Open-Meteo hourly history. Read `AGENTS.md` first, then
 `PLANNING.md`, `TASKS.md`, `DATA_SPEC.md`, `EVALUATION.md`, `RESULT_SPEC.md`.
 
-## Status (Phase 5 code ready — human-run experiments next)
+## Status (Phase 6 code ready — human-run experiments next)
 
 Done: package skeleton, typed config loaders, device/seed/logging helpers,
 leakage guard, CLI `setup-check`, download + clean + quality report, calendar +
 solar + lag/rolling features, the direct multi-horizon dataset, Ridge and
 LightGBM per-horizon training with native bundles, baseline comparison,
-ablations and experiment logging, and Phase 5 sequence models (GRU, LSTM,
-causal TCN, small Transformer; causal windows; train-only scaler; early
+ablations and experiment logging, Phase 5 sequence models (GRU, LSTM, causal
+TCN, small Transformer; causal windows; train-only scaler; early
 stopping/LR schedule/gradient clipping; safetensors checkpoints and bundles;
-`compare-models`; CPU/GPU `benchmark`). Phase 4 results and the Phase 5
-handoff are in `TASKS.md`.
+`compare-models`; CPU/GPU `benchmark`), and Phase 6 probabilistic forecasting:
+LightGBM quantile regression (10/50/90) and GRU pinball-loss quantiles,
+LightGBM 4-class cloud-cover classification with validation-only temperature
+scaling, pinball/CRPS/80% interval coverage metrics, classification
+accuracy/Brier/log-loss/ECE/reliability metrics, and optional calibration plots
+under `experiments/<site_id>/<run_id>/plots/`. Phase 4/5 results and the
+Phase 6 handoff are in `TASKS.md`.
 
-Next: the human installs the DL extra and runs the sequence experiments in
-`TASKS.md` Phase 5; the agent does not run training/evaluation.
+Next: the human installs the extras and runs the Phase 6 commands in
+`TASKS.md`; the agent does not run training/evaluation.
 
 Not built yet: the packaging commands (`export`/`promote`/`list-models`/`predict`).
 Those CLI commands exist with their final options and stop with exit code 2.
@@ -90,6 +95,13 @@ in the git-ignored `LOCAL_ENVIRONMENT.md`, not in this README (AGENTS.md rule
 - `configs/lgbm_calibrated.yaml` — L1 with `calibrate_bias: true`: a per-horizon
   validation bias offset is stored in the bundle and subtracted at predict time
   (test is never used to fit it).
+- `configs/lgbm_quantile.yaml` — LightGBM quantile regression (10/50/90, one
+  booster per target/horizon/quantile; q0.5 is also `y_pred`).
+- `configs/lgbm_classification.yaml` — LightGBM 4-class classification
+  (clear/partly/mostly/overcast) with validation-only `temperature` scaling and
+  `y_prob_<label>`/`y_class_pred` outputs.
+- `configs/gru_quantile.yaml` — GRU sequence model with `loss: pinball` and
+  quantile outputs 10/50/90 (checkpoint selection on validation pinball loss).
 
 Site facts, units and source suffixes are documented in `DATA_SPEC.md`; the
 leakage rules are in `DATA_SPEC.md` §5 and `EVALUATION.md`.
@@ -104,8 +116,12 @@ python -m cloudcast quality --site <site_id>           # by-year Markdown/JSON q
 python -m cloudcast features --site <site_id>          # -> data/<site_id>/processed/features_<source>.parquet
 python -m cloudcast train    --site <site_id> --config configs/lgbm_baseline.yaml --device auto
 python -m cloudcast train    --site <site_id> --config configs/gru_baseline.yaml --device auto --seed 0
-#   sequence configs: gru/lstm/tcn/transformer_baseline.yaml, gru_unbounded.yaml
+#   sequence configs: gru/lstm/tcn/transformer_baseline.yaml, gru_unbounded.yaml, gru_quantile.yaml
 #   --seed overrides the run seed (repeat for seeds 0/1/2); --resume <run_id> resumes
+python -m cloudcast train    --site <site_id> --config configs/lgbm_quantile.yaml --device auto
+python -m cloudcast train    --site <site_id> --config configs/lgbm_classification.yaml --device auto
+#   probabilistic runs add `probabilistic` metrics blocks and y_q* / y_prob_* columns;
+#   calibration plots go to experiments/<site_id>/<run_id>/plots/ when matplotlib is installed
 python -m cloudcast evaluate --site <site_id> --run <run_id>      # comparison vs baselines
 python -m cloudcast compare-models --site <site_id>              # multi-seed/model mean ± std report
 python -m cloudcast benchmark --site <site_id> --config configs/gru_baseline.yaml --device auto
@@ -121,6 +137,15 @@ ruff check . && ruff format --check .
 Agents never run `train`, `evaluate` on real data, `export` or `predict`
 (AGENTS.md rule 11). Results are read from `experiments/<site_id>/` in the order
 given by `RESULT_SPEC.md` §1.
+
+Phase 6 probability notes: quantile runs add `y_q10`, `y_q50`, `y_q90` to
+`predictions.parquet` and a `probabilistic` block per target/split in
+`metrics.json` (pinball, approximate CRPS, coverage by level, 80% interval
+coverage/width, per horizon); classification runs add `y_prob_<label>` and
+`y_class_pred` plus accuracy, macro-F1, Brier, log loss, ECE, confusion matrix
+and reliability curves. Calibration plots are drawn lazily with headless
+matplotlib (`Agg`) into `plots/`; matplotlib is included in `.[dev]`, and if it
+is missing the plot step records a warning instead of failing the run.
 
 ## Repository layout
 

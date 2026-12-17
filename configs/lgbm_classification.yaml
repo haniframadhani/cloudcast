@@ -1,0 +1,34 @@
+# LightGBM multiclass cloud-cover classification with calibrated probabilities (T6.2).
+# Human-run: python -m cloudcast train --site <site_id> --config configs/lgbm_classification.yaml
+# Classes: clear <25, partly 25-50, mostly 50-87.5, overcast >=87.5 (EVALUATION.md §4).
+# Temperature scaling (if enabled) is fitted on validation only; the point `y_pred`
+# is the expected cloud cover from the calibrated class probabilities.
+model: lightgbm
+name: lgbm_classification
+task: classification
+calibration: temperature          # none | temperature (validation-fit log-loss scaling)
+targets: [cloud_cover]           # set `targets: []` for all cloud layers
+multi_horizon: per_horizon
+params:
+  learning_rate: 0.05
+  num_leaves: 31
+  min_data_in_leaf: 100
+  feature_fraction: 0.8
+  bagging_fraction: 0.8
+  bagging_freq: 1
+  lambda_l2: 1.0
+  num_threads: 4
+  deterministic: true
+  force_col_wise: true
+  # objective=multiclass, num_class=4, metric=multi_logloss are set by the trainer.
+num_boost_round: 1200
+early_stopping_rounds: 100
+max_train_rows: null
+importance_type: gain
+shap_max_rows: null
+
+search:
+  enabled: false                 # validation-only search is regression-only
+
+seed: 0
+feature_groups: {}

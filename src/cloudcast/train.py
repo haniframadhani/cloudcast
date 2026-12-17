@@ -25,10 +25,23 @@ import yaml
 from cloudcast.features.build import load_interim
 from cloudcast.features.dataset import build_direct_dataset, issue_index_for_targets
 from cloudcast.features.lags import build_issue_features
-from cloudcast.models.gbm import fit_lightgbm, search_lightgbm, shap_importance
+from cloudcast.models.dependencies import MissingDependencyError
+from cloudcast.models.gbm import (
+    fit_lightgbm,
+    fit_lightgbm_classifier,
+    fit_quantile_lightgbm,
+    search_lightgbm,
+    shap_importance,
+)
 from cloudcast.models.linear import fit_ridge
 from cloudcast.models.split import Split, chronological_split
 from cloudcast.models.tabular_bundle import TabularModelBundle
+from cloudcast.probabilistic import (
+    attach_classification,
+    attach_quantiles,
+    probabilistic_block,
+    probabilistic_markdown_lines,
+)
 from cloudcast.utils.config import (
     FEATURE_GROUPS,
     DataConfig,
@@ -45,12 +58,15 @@ from cloudcast.utils.config import (
 )
 from cloudcast.utils.device import get_device
 from cloudcast.utils.metrics import (
+    CLASS_BINS,
+    CLASS_LABELS,
     bias,
     mae,
     per_horizon_report,
     rmse,
     slice_report,
 )
+from cloudcast.utils.plots import generate_calibration_plots
 from cloudcast.utils.repro import unique_run_id
 
 SPLIT_NAMES = ("val", "test")
@@ -188,7 +204,7 @@ def _search_params(
 ) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     """Random search on validation horizons only (never touches test)."""
     search = ctx.model.search
-    if ctx.model.model != "lightgbm" or not search.get("enabled"):
+    if ctx.model.model != "lightgbm" or ctx.model.task != "regression" or not search.get("enabled"):
         return dict(ctx.model.params), [], "fixed"
     horizons = tuple(search.get("horizons_h") or ctx.horizons)
     train_sets: list[tuple[np.ndarray, np.ndarray]] = []
@@ -260,9 +276,52 @@ def _fit_one(
         raise ValueError(f"{target} h={horizon}: not enough train/val rows")
 
     X_train, y_train = _subsample(X_train, y_train, ctx.model.max_train_rows, seed)
-    if ctx.model.model == "ridge":
+    task = ctx.model.task
+    bundle_kind = ctx.model.model
+    if task == "quantile":
+        model = fit_quantile_lightgbm(
+            X_train,
+            y_train,
+            feature_names,
+            quantiles=ctx.model.quantiles,
+            params=params,
+            num_boost_round=ctx.model.num_boost_round,
+            early_stopping_rounds=ctx.model.early_stopping_rounds,
+            X_val=X_val,
+            y_val=y_val,
+            seed=seed,
+        )
+        bundle_kind = "lightgbm_quantile"
+        info: dict[str, Any] = {
+            "best_iteration": model.best_iteration,
+            "best_iterations": model.best_iterations,
+            "params": params,
+            "quantiles": list(ctx.model.quantiles),
+        }
+    elif task == "classification":
+        model = fit_lightgbm_classifier(
+            X_train,
+            y_train,
+            feature_names,
+            bins=CLASS_BINS,
+            calibration=ctx.model.calibration,
+            params=params,
+            num_boost_round=ctx.model.num_boost_round,
+            early_stopping_rounds=ctx.model.early_stopping_rounds,
+            X_val=X_val,
+            y_val=y_val,
+            seed=seed,
+        )
+        bundle_kind = "lightgbm_classifier"
+        info = {
+            "best_iteration": model.best_iteration,
+            "params": params,
+            "calibration": dict(getattr(model, "calibration", {}) or {}),
+            "temperature": float(getattr(model, "temperature", 1.0)),
+        }
+    elif ctx.model.model == "ridge":
         model = fit_ridge(X_train, y_train, feature_names, alpha=ctx.model.alpha)
-        info: dict[str, Any] = {"alpha": ctx.model.alpha}
+        info = {"alpha": ctx.model.alpha}
     else:
         model = fit_lightgbm(
             X_train,
@@ -285,14 +344,15 @@ def _fit_one(
     )
     del X_train, y_train
     bias_offset = 0.0
-    if ctx.model.calibrate_bias:
+    if ctx.model.calibrate_bias and task == "regression":
         raw_val = np.asarray(model.predict(X_val), dtype=float)
         bias_offset = bias(y_val, raw_val)
         info["bias_offset"] = bias_offset
         info["val_bias_after"] = bias(y_val, np.clip(raw_val - bias_offset, 0.0, 100.0))
     shap_frame: pd.DataFrame | None = None
     if (
-        ctx.model.model == "lightgbm"
+        task == "regression"
+        and ctx.model.model == "lightgbm"
         and ctx.model.shap_max_rows is not None
         and horizon == ctx.horizons[0]
     ):
@@ -301,7 +361,7 @@ def _fit_one(
         shap_frame = shap_importance(model, X_val, max_rows=ctx.model.shap_max_rows, seed=seed)
 
     bundle = TabularModelBundle(
-        kind=ctx.model.model,
+        kind=bundle_kind,
         target=target,
         feature_names=feature_names,
         horizons=(horizon,),
@@ -320,6 +380,12 @@ def _fit_one(
         },
         model=model,
         bias=bias_offset,
+        quantiles=ctx.model.quantiles if task == "quantile" else (),
+        class_labels=CLASS_LABELS if task == "classification" else (),
+        bins=CLASS_BINS if task == "classification" else (),
+        temperature=(
+            float(getattr(model, "temperature", 1.0)) if task == "classification" else 1.0
+        ),
     )
     if save_root is not None:
         bundle.save(save_root / target / f"h_{horizon:02d}")
@@ -333,7 +399,14 @@ def _fit_one(
             X_pred, _ = _arrays(dataset, target)
             frame = _prediction_frame(dataset, target, split_name)
             del dataset
-        frame["y_pred"] = bundle.predict(X_pred)
+        if task == "quantile":
+            frame["y_pred"] = bundle.predict(X_pred)
+            frame = attach_quantiles(frame, bundle.predict_quantiles(X_pred), ctx.model.quantiles)
+        elif task == "classification":
+            frame["y_pred"] = bundle.predict(X_pred)
+            frame = attach_classification(frame, bundle.predict_proba(X_pred))
+        else:
+            frame["y_pred"] = bundle.predict(X_pred)
         predictions[split_name] = frame
 
     return {
@@ -368,7 +441,7 @@ def _metrics_for(
         wide = wide[[f"h_{horizon}" for horizon in ctx.horizons]].sort_index()
         actual = ctx.table[target]
         per_horizon = per_horizon_report(wide, actual)
-        report[split_name] = {
+        split_report: dict[str, Any] = {
             "per_horizon": per_horizon.to_dict(orient="records"),
             "overall": {
                 "mae": mae(actual.reindex(block["target_time"]), block["y_pred"]),
@@ -381,6 +454,15 @@ def _metrics_for(
                 for key, frame in slice_report(wide, actual, timezone).items()
             },
         }
+        probabilistic = probabilistic_block(
+            block,
+            ctx.model.task,
+            quantiles=ctx.model.quantiles,
+            bins=CLASS_BINS,
+        )
+        if probabilistic is not None:
+            split_report["probabilistic"] = probabilistic
+        report[split_name] = split_report
     return report
 
 
@@ -469,6 +551,13 @@ def _render_metrics_md(metrics: dict[str, Any]) -> str:
         f"Source: `{metrics['source']}` · device: `{metrics['device']}` · "
         f"git: `{metrics['git_hash']}`",
         f"Splits: `{json.dumps(metrics['splits'])}`",
+        f"Task: `{metrics.get('task', 'regression')}`"
+        + (f" · quantiles: `{metrics['quantiles']}`" if metrics.get("quantiles") else "")
+        + (
+            f" · calibration: `{metrics['calibration']}`"
+            if metrics.get("calibration") and metrics.get("calibration") != "none"
+            else ""
+        ),
         "",
         "Validation was used for early stopping/search; **test is the honest hold-out**.",
         "",
@@ -495,6 +584,24 @@ def _render_metrics_md(metrics: dict[str, Any]) -> str:
                 row["horizon_h"]: round(row["mae"], 2) for row in block[split_name]["per_horizon"]
             }
             lines.append(f"  - MAE/h: {per_horizon}")
+            probabilistic = block[split_name].get("probabilistic")
+            if probabilistic is not None:
+                lines.extend(
+                    probabilistic_markdown_lines(
+                        target,
+                        split_name,
+                        probabilistic,
+                        metrics.get("task", "regression"),
+                    )
+                )
+        lines.append("")
+    for warning in metrics.get("warnings") or []:
+        lines.append(f"- Warning: {warning}")
+    if metrics.get("warnings"):
+        lines.append("")
+    if metrics.get("plots"):
+        lines.append("Calibration plots:")
+        lines.extend(f"- `{path}`" for path in metrics["plots"])
         lines.append("")
     top = metrics.get("feature_importance", {})
     for target, rows in top.items():
@@ -622,6 +729,10 @@ def run_training(
         "site_id": site_id,
         "run_id": run,
         "model": ctx.model.model,
+        "experiment_name": ctx.model.experiment_name,
+        "task": ctx.model.task,
+        "quantiles": list(ctx.model.quantiles),
+        "calibration": ctx.model.calibration,
         "source": ctx.source,
         "device": resolved_device,
         "git_hash": _git_hash(base),
@@ -634,14 +745,19 @@ def run_training(
         "feature_count": int(ctx.issue.shape[1]),
         "feature_groups": ctx.feature_groups,
         "calibrate_bias": ctx.model.calibrate_bias,
-        "targets_metrics": targets_metrics,
+        "target_metrics": targets_metrics,
         "feature_importance": importance,
         "shap_importance": shap,
         "training": training,
     }
-    # Keep the documented top-level shape (`targets` metadata + metrics block).
-    metrics["target_metrics"] = targets_metrics
-    del metrics["targets_metrics"]
+    warnings: list[str] = []
+    try:
+        plot_paths = generate_calibration_plots(metrics, run_dir / "plots", ctx.model.task)
+    except MissingDependencyError as exc:
+        plot_paths = []
+        warnings.append(str(exc))
+    metrics["plots"] = [str(Path(path).relative_to(run_dir)) for path in plot_paths]
+    metrics["warnings"] = warnings
     write_experiment(ctx, run, metrics, predictions, run_dir)
     metrics["run_dir"] = str(run_dir)
     metrics["models_dir"] = str(models_dir)

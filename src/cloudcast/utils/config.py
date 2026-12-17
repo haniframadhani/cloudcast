@@ -38,6 +38,8 @@ TARGETS = ("cloud_cover", "cloud_cover_low", "cloud_cover_mid", "cloud_cover_hig
 LAYOUTS = ("per_model", "long", "wide")
 DEVICES = ("auto", "cpu", "gpu")
 MODELS = ("ridge", "lightgbm")
+MODEL_TASKS = ("regression", "quantile", "classification")
+CALIBRATION_MODES = ("none", "temperature")
 MULTI_HORIZON_MODES = ("per_horizon", "long")
 FEATURE_GROUPS = (
     "cloud_history",
@@ -477,10 +479,13 @@ def load_train(root: Path | None = None) -> TrainConfig:
 
 @dataclass(frozen=True)
 class ModelConfig:
-    """One tabular model run (TASKS.md T4.4/T4.5).
+    """One tabular model run (TASKS.md T4.4/T4.5, Phase 6).
 
     ``targets`` empty means every target from ``configs/features.yaml``. The
     ``feature_groups`` mapping overrides the feature config for ablations.
+    ``task`` selects point regression, quantile regression (``quantiles`` are
+    levels in ``(0, 1)`` including ``0.5`` for the point forecast) or class
+    classification with optional validation-fitted temperature calibration.
     """
 
     model: str
@@ -497,6 +502,31 @@ class ModelConfig:
     seed: int | None
     shap_max_rows: int | None = None
     calibrate_bias: bool = False
+    name: str | None = None
+    task: str = "regression"
+    quantiles: tuple[float, ...] = ()
+    calibration: str = "none"
+
+    @property
+    def experiment_name(self) -> str:
+        """Grouping label for multi-seed comparison reports."""
+        return self.name or self.model
+
+
+def _as_quantiles(value: Any, key: str, path: Path) -> tuple[float, ...]:
+    """Parse an optional strictly increasing list of quantile levels in (0, 1)."""
+    if value in (None, "", []):
+        return ()
+    if not isinstance(value, (list, tuple)):
+        raise ConfigError(f"{path}: {key} must be a list of numbers in (0, 1)")
+    levels = tuple(_as_float(item, key, path) for item in value)
+    if not levels:
+        return ()
+    if any(level <= 0.0 or level >= 1.0 for level in levels):
+        raise ConfigError(f"{path}: {key} must lie strictly inside (0, 1), got {levels}")
+    if any(right <= left for left, right in zip(levels, levels[1:], strict=False)):
+        raise ConfigError(f"{path}: {key} must be strictly increasing, got {levels}")
+    return levels
 
 
 def _as_int_or_none(value: Any, key: str, path: Path) -> int | None:
@@ -519,6 +549,32 @@ def load_model_config(path: Path, root: Path | None = None) -> ModelConfig:
     model = str(raw.get("model") or "").strip()
     if model not in MODELS:
         raise ConfigError(f"{path}: model must be one of {list(MODELS)}, got {model!r}")
+
+    name_value = raw.get("name")
+    name = None if name_value in (None, "") else str(name_value).strip()
+    if name == "":
+        raise ConfigError(f"{path}: name must be a non-empty string or null")
+
+    task = str(raw.get("task") or "regression").strip().lower()
+    if task not in MODEL_TASKS:
+        raise ConfigError(f"{path}: task must be one of {list(MODEL_TASKS)}, got {task!r}")
+    quantiles = _as_quantiles(raw.get("quantiles"), "quantiles", path)
+    calibration = str(raw.get("calibration") or "none").strip().lower()
+    if calibration not in CALIBRATION_MODES:
+        raise ConfigError(
+            f"{path}: calibration must be one of {list(CALIBRATION_MODES)}, got {calibration!r}"
+        )
+    if task != "regression" and model != "lightgbm":
+        raise ConfigError(f"{path}: task {task!r} is only supported for model: lightgbm")
+    if task == "quantile":
+        if not quantiles:
+            raise ConfigError(f"{path}: quantiles are required for task: quantile")
+        if not any(abs(level - 0.5) <= 1e-9 for level in quantiles):
+            raise ConfigError(f"{path}: quantiles must include 0.5 for the point forecast")
+    elif quantiles:
+        raise ConfigError(f"{path}: quantiles are only valid for task: quantile")
+    if task != "classification" and calibration != "none":
+        raise ConfigError(f"{path}: calibration is only supported for task: classification")
 
     targets = tuple(str(t).strip() for t in raw.get("targets") or ())
     unknown = sorted(set(targets) - set(TARGETS))
@@ -565,6 +621,8 @@ def load_model_config(path: Path, root: Path | None = None) -> ModelConfig:
             if not isinstance(values, list) or not values:
                 raise ConfigError(f"{path}: search.param_grid.{key} must be a non-empty list")
         search["param_grid"] = {str(key): list(values) for key, values in grid.items()}
+        if search["enabled"] and task != "regression":
+            raise ConfigError(f"{path}: search is only supported for task: regression")
 
     feature_groups = _as_feature_groups(raw.get("feature_groups"), path)
 
@@ -574,6 +632,10 @@ def load_model_config(path: Path, root: Path | None = None) -> ModelConfig:
 
     seed_value = raw.get("seed")
     seed = None if seed_value is None else _as_int(seed_value, "seed", path)
+
+    calibrate_bias = _as_bool(raw.get("calibrate_bias", False), "calibrate_bias", path)
+    if calibrate_bias and task != "regression":
+        raise ConfigError(f"{path}: calibrate_bias is only supported for task: regression")
 
     return ModelConfig(
         model=model,
@@ -589,7 +651,11 @@ def load_model_config(path: Path, root: Path | None = None) -> ModelConfig:
         importance_type=importance,
         seed=seed,
         shap_max_rows=_as_int_or_none(raw.get("shap_max_rows"), "shap_max_rows", path),
-        calibrate_bias=_as_bool(raw.get("calibrate_bias", False), "calibrate_bias", path),
+        calibrate_bias=calibrate_bias,
+        name=name,
+        task=task,
+        quantiles=quantiles,
+        calibration=calibration,
     )
 
 
@@ -626,6 +692,7 @@ class DeepModelConfig:
     params: dict[str, Any]
     feature_groups: dict[str, bool]
     seed: int | None
+    quantiles: tuple[float, ...] = ()
 
     @property
     def experiment_name(self) -> str:
@@ -736,6 +803,15 @@ def load_deep_model_config(path: Path, root: Path | None = None) -> DeepModelCon
     if loss not in LOSSES:
         raise ConfigError(f"{path}: loss must be one of {list(LOSSES)}, got {loss!r}")
 
+    quantiles = _as_quantiles(raw.get("quantiles"), "quantiles", path)
+    if loss == "pinball":
+        if not quantiles:
+            raise ConfigError(f"{path}: loss: pinball requires quantiles")
+        if not any(abs(level - 0.5) <= 1e-9 for level in quantiles):
+            raise ConfigError(f"{path}: quantiles must include 0.5 for the point forecast")
+    elif quantiles:
+        raise ConfigError(f"{path}: quantiles require loss: pinball")
+
     huber_delta = _as_float(raw.get("huber_delta", 1.0), "huber_delta", path)
     if huber_delta <= 0:
         raise ConfigError(f"{path}: huber_delta must be > 0, got {huber_delta}")
@@ -827,4 +903,5 @@ def load_deep_model_config(path: Path, root: Path | None = None) -> DeepModelCon
         params=resolved_params,
         feature_groups=feature_groups,
         seed=seed,
+        quantiles=quantiles,
     )

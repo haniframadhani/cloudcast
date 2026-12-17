@@ -49,4 +49,4 @@ def test_invalid_architecture_params_rejected(model: str, params: dict, message:
 
 def test_modes_are_documented_values() -> None:
     assert OUTPUT_MODES == ("sigmoid", "clip")
-    assert LOSSES == ("l1", "huber", "mse")
+    assert LOSSES == ("l1", "huber", "mse", "pinball")

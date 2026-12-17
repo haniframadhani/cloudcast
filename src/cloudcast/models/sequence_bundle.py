@@ -56,13 +56,16 @@ class SequenceModelBundle:
     metadata: dict[str, Any]
     model: Any | None = None
     device: str = "cpu"
+    quantile_levels: tuple[float, ...] = ()
 
     def predict(self, windows_raw: Any, target_features: Any) -> np.ndarray:
         """Normalise raw windows and return predictions in [0, 100] percent.
 
         ``windows_raw`` has shape ``(batch, window_h, channels)`` and
         ``target_features`` ``(batch, horizons, target_feature_count)``; both are
-        converted with the train-fitted scaler (features are not scaled).
+        converted with the train-fitted scaler (features are not scaled). Point
+        bundles return ``(batch, targets, horizons)``; quantile bundles return
+        ``(batch, targets, horizons, num_quantiles)`` sorted ascending.
         """
         if self.model is None:
             raise BundleError("bundle has no in-memory model; load it first")
@@ -123,6 +126,7 @@ class SequenceModelBundle:
             "target_feature_names": list(self.target_feature_names),
             "target_names": list(self.target_names),
             "horizons": [int(h) for h in self.horizons],
+            "quantile_levels": [float(level) for level in self.quantile_levels],
             "site": self.site,
             "metadata": self.metadata,
             "model_file": WEIGHTS_FILE,
@@ -174,6 +178,7 @@ class SequenceModelBundle:
         target_feature_names = tuple(str(name) for name in payload["target_feature_names"])
         target_names = tuple(str(name) for name in payload["target_names"])
         horizons = tuple(int(h) for h in payload["horizons"])
+        quantile_levels = tuple(float(level) for level in (payload.get("quantile_levels") or ()))
         model = build_sequence_model(
             str(payload["model_kind"]),
             input_channels=len(channel_names),
@@ -182,6 +187,7 @@ class SequenceModelBundle:
             target_feature_dim=len(target_feature_names),
             params=dict(payload.get("arch_params") or {}),
             output_mode=str(payload.get("output", "sigmoid")),
+            quantile_levels=quantile_levels,
         )
         try:
             torch, _, _ = require_torch()
@@ -211,4 +217,5 @@ class SequenceModelBundle:
             metadata=dict(payload.get("metadata") or {}),
             model=model,
             device=str(device),
+            quantile_levels=quantile_levels,
         )

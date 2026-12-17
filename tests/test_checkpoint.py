@@ -38,6 +38,26 @@ def test_load_rejects_unsupported_version(tmp_path: Path) -> None:
         load_checkpoint(path)
 
 
+def test_save_checkpoint_accepts_sequence_training_fields() -> None:
+    import inspect
+
+    params = inspect.signature(save_checkpoint).parameters
+    for name in (
+        "epoch",
+        "best_epoch",
+        "best_val_mae",
+        "best_val_loss",
+        "best_val_score",
+        "selection_metric",
+        "patience",
+        "history",
+        "scheduler",
+        "metadata",
+        "rng_state",
+    ):
+        assert name in params
+
+
 def test_load_detects_missing_file_and_checksum_mismatch(tmp_path: Path) -> None:
     directory = tmp_path / "ckpt"
     missing = _fake_checkpoint(
@@ -87,6 +107,9 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path: Path) ->
         epoch=3,
         best_epoch=2,
         best_val_mae=4.25,
+        best_val_loss=3.75,
+        best_val_score=3.75,
+        selection_metric="val_loss",
         patience=1,
         history=[{"epoch": 3, "val_mae": 4.5}],
     )
@@ -114,6 +137,9 @@ def test_checkpoint_round_trip_restores_weights_and_optimizer(tmp_path: Path) ->
     assert payload["epoch"] == 3
     assert payload["best_epoch"] == 2
     assert payload["best_val_mae"] == pytest.approx(4.25)
+    assert payload["best_val_loss"] == pytest.approx(3.75)
+    assert payload["best_val_score"] == pytest.approx(3.75)
+    assert payload["selection_metric"] == "val_loss"
     assert payload["patience"] == 1
     assert payload["history"] == [{"epoch": 3, "val_mae": 4.5}]
     for name, tensor in model.state_dict().items():

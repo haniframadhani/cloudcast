@@ -139,6 +139,7 @@ def _model_classes() -> tuple[Any, ...]:
             target_feature_dim: int,
             params: dict[str, Any],
             output_mode: str,
+            quantile_levels: Sequence[float] = (),
         ):
             super().__init__()
             if output_mode not in OUTPUT_MODES:
@@ -151,6 +152,8 @@ def _model_classes() -> tuple[Any, ...]:
             self.horizons = tuple(int(h) for h in horizons)
             self.target_feature_dim = int(target_feature_dim)
             self.output_mode = output_mode
+            self.quantile_levels = tuple(float(level) for level in quantile_levels)
+            self.num_quantiles = len(self.quantile_levels) if self.quantile_levels else 1
             self.arch_params = dict(params)
             dropout = float(params["dropout"])
 
@@ -200,7 +203,7 @@ def _model_classes() -> tuple[Any, ...]:
                 nn.Linear(head_in, head_hidden),
                 nn.GELU(),
                 nn.Dropout(dropout),
-                nn.Linear(head_hidden, self.num_targets),
+                nn.Linear(head_hidden, self.num_targets * self.num_quantiles),
             )
 
         def _positional_encoding(self, length: int, dim: int, device, dtype):
@@ -232,11 +235,14 @@ def _model_classes() -> tuple[Any, ...]:
             return encoded[:, -1, :]
 
         def forward(self, x, target_features):
-            """Return forecasts in percent, shape ``(batch, targets, horizons)``.
+            """Return forecasts in percent.
 
-            For ``output_mode == "clip"`` values are unbounded during training and
-            clipped to [0, 100] by :meth:`predict_percent`/the bundle at inference.
-            For ``output_mode == "sigmoid"`` the head output is ``100 * sigmoid``.
+            Shape is ``(batch, targets, horizons)`` for point models and
+            ``(batch, targets, horizons, num_quantiles)`` when ``quantile_levels``
+            are configured. For ``output_mode == "clip"`` values are unbounded
+            during training and clipped to [0, 100] by :meth:`predict_percent`/
+            the bundle at inference. For ``output_mode == "sigmoid"`` the head
+            output is ``100 * sigmoid``.
             """
             if x.ndim != 3 or x.shape[-1] != self.input_channels:
                 raise SequenceError(
@@ -261,17 +267,38 @@ def _model_classes() -> tuple[Any, ...]:
             head_input = torch.cat(
                 [expanded, target_features.to(dtype=context.dtype), horizon_emb], dim=-1
             )
-            out = self.head(head_input).permute(0, 2, 1)
+            raw = self.head(head_input).view(
+                batch, len(self.horizons), self.num_targets, self.num_quantiles
+            )
+            out = raw.permute(0, 2, 1, 3)
+            if not self.quantile_levels:
+                out = out.squeeze(-1)
             if self.output_mode == "sigmoid":
                 out = 100.0 * torch.sigmoid(out)
             return out
 
         def predict_percent(self, x, target_features):
-            """Forward pass clipped to the physical cloud-cover range [0, 100]."""
-            return self.forward(x, target_features).clamp(0.0, 100.0)
+            """Forward pass clipped to [0, 100]; quantiles are sorted ascending."""
+            out = self.forward(x, target_features).clamp(0.0, 100.0)
+            if self.quantile_levels:
+                out, _ = torch.sort(out, dim=-1)
+            return out
 
     _CLASSES = (SequenceForecaster,)
     return _CLASSES
+
+
+def _validate_quantile_levels(quantile_levels: Sequence[float] | None) -> tuple[float, ...]:
+    levels = tuple(float(level) for level in (quantile_levels or ()))
+    if not levels:
+        return ()
+    if any(level <= 0.0 or level >= 1.0 for level in levels):
+        raise SequenceError(f"quantile_levels must lie strictly inside (0, 1), got {levels}")
+    if any(right <= left for left, right in zip(levels, levels[1:], strict=False)):
+        raise SequenceError(f"quantile_levels must be strictly increasing, got {levels}")
+    if not any(abs(level - 0.5) <= 1e-9 for level in levels):
+        raise SequenceError("quantile_levels must include 0.5 for the point forecast")
+    return levels
 
 
 def build_sequence_model(
@@ -283,6 +310,7 @@ def build_sequence_model(
     target_feature_dim: int,
     params: dict[str, Any] | None = None,
     output_mode: str = "sigmoid",
+    quantile_levels: Sequence[float] | None = None,
 ) -> Any:
     """Build one sequence forecaster from a validated config."""
     resolved = resolve_architecture_params(model_kind, params)
@@ -292,6 +320,7 @@ def build_sequence_model(
         raise SequenceError("input_channels and num_targets must be >= 1")
     if target_feature_dim < 0:
         raise SequenceError("target_feature_dim must be >= 0")
+    levels = _validate_quantile_levels(quantile_levels)
     (cls,) = _model_classes()
     return cls(
         model_kind=model_kind,
@@ -301,6 +330,7 @@ def build_sequence_model(
         target_feature_dim=target_feature_dim,
         params=resolved,
         output_mode=output_mode,
+        quantile_levels=levels,
     )
 
 
@@ -318,16 +348,47 @@ def masked_loss(
     *,
     loss: str = "l1",
     huber_delta: float = 1.0,
+    quantile_levels: Sequence[float] | None = None,
 ) -> Any:
-    """Masked regression loss in percent units.
+    """Masked regression/quantile loss in percent units.
 
-    ``prediction``/``target`` have shape ``(batch, targets, horizons)``; ``mask``
-    is boolean with the same shape and selects rows with a finite observed label
-    inside the split. Returns a scalar tensor (0 when the batch has no labels).
+    For point losses, ``prediction``/``target`` have shape
+    ``(batch, targets, horizons)``. For ``loss="pinball"`` predictions have
+    shape ``(batch, targets, horizons, Q)`` with ``quantile_levels`` of length
+    ``Q``; 3-D targets/masks are expanded along the quantile axis. ``mask`` is
+    boolean and selects rows with a finite observed label inside the split.
+    Returns a scalar tensor (0 when the batch has no labels).
     """
     torch, _, F = require_torch()
     if loss not in LOSSES:
         raise SequenceError(f"loss must be one of {list(LOSSES)}, got {loss!r}")
+    if loss == "pinball":
+        levels = _validate_quantile_levels(quantile_levels)
+        if not levels:
+            raise SequenceError("loss: pinball requires quantile_levels")
+        if prediction.ndim != 4 or prediction.shape[-1] != len(levels):
+            raise SequenceError(
+                "pinball loss expects prediction of shape (batch, targets, horizons, "
+                f"{len(levels)}), got {tuple(prediction.shape)}"
+            )
+        if target.ndim == 3:
+            target = target.unsqueeze(-1).expand_as(prediction)
+        if mask.ndim == 3:
+            mask = mask.unsqueeze(-1).expand_as(prediction)
+        if target.shape != prediction.shape or mask.shape != prediction.shape:
+            raise SequenceError("target and mask must align with prediction for pinball loss")
+        q = torch.as_tensor(levels, dtype=prediction.dtype, device=prediction.device)
+        q = q.view(1, 1, 1, -1)
+        diff = target.to(dtype=prediction.dtype) - prediction
+        elementwise = torch.maximum(q * diff, (q - 1.0) * diff)
+        mask_f = mask.to(dtype=prediction.dtype)
+        total = (elementwise * mask_f).sum()
+        count = mask_f.sum()
+        if float(count.detach().cpu()) == 0.0:
+            return prediction.sum() * 0.0
+        return total / count
+    if quantile_levels:
+        raise SequenceError("quantile_levels require loss: pinball")
     mask_f = mask.to(dtype=prediction.dtype)
     if loss == "l1":
         elementwise = F.l1_loss(prediction, target, reduction="none")

@@ -309,12 +309,31 @@ def train(
         raise typer.Exit(code=2) from exc
     typer.echo(f"wrote {metrics['run_dir']}")
     for target, block in metrics["target_metrics"].items():
-        test = block.get("test", {}).get("overall")
+        test_block = block.get("test", {})
+        test = test_block.get("overall")
         if test:
             typer.echo(
                 f"{target}: test MAE {test['mae']:.3f}, RMSE {test['rmse']:.3f}, "
                 f"bias {test['bias']:+.3f} (n={test['n']})"
             )
+        probabilistic = test_block.get("probabilistic")
+        if probabilistic:
+            if "crps" in probabilistic:
+                coverage = probabilistic.get("coverage_80")
+                coverage_text = f"{coverage:.3f}" if coverage is not None else "n/a"
+                crps = probabilistic.get("crps")
+                crps_text = f"{crps:.3f}" if crps is not None else "n/a"
+                typer.echo(f"{target}: test CRPS {crps_text}, 80% coverage {coverage_text}")
+            elif "accuracy" in probabilistic:
+                accuracy = probabilistic.get("accuracy")
+                accuracy_text = f"{accuracy:.3f}" if accuracy is not None else "n/a"
+                brier = probabilistic.get("brier")
+                brier_text = f"{brier:.3f}" if brier is not None else "n/a"
+                ece = probabilistic.get("ece")
+                ece_text = f"{ece:.3f}" if ece is not None else "n/a"
+                typer.echo(
+                    f"{target}: test accuracy {accuracy_text}, Brier {brier_text}, ECE {ece_text}"
+                )
 
 
 @app.command()

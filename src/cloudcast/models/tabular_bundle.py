@@ -18,13 +18,20 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from cloudcast.models.gbm import GbmModel
+from cloudcast.models.gbm import (
+    GbmClassifierModel,
+    GbmModel,
+    QuantileGbmModel,
+    quantile_model_filename,
+)
 from cloudcast.models.linear import RidgeModel
+from cloudcast.utils.metrics import CLASS_BINS, CLASS_LABELS
 
 BUNDLE_VERSION = 1
 BUNDLE_FILE = "bundle.json"
 SCALER_FILE = "scaler.json"
 LIGHTGBM_FILE = "lgbm_model.txt"
+CLASSIFIER_FILE = "lgbm_classifier.txt"
 RIDGE_FILE = "ridge_model.json"
 
 
@@ -50,28 +57,65 @@ class TabularModelBundle:
     horizons: tuple[int, ...]
     site: dict[str, Any]
     metadata: dict[str, Any] = field(default_factory=dict)
-    model: RidgeModel | GbmModel | None = None
+    model: RidgeModel | GbmModel | QuantileGbmModel | GbmClassifierModel | None = None
     # Mean validation bias (forecast - actual) subtracted at predict time when
     # the run enabled calibration; 0.0 means raw model output.
     bias: float = 0.0
+    quantiles: tuple[float, ...] = ()
+    class_labels: tuple[str, ...] = ()
+    bins: tuple[float, ...] = ()
+    temperature: float = 1.0
 
-    def predict(self, X: Any) -> np.ndarray:
-        if self.model is None:
-            raise BundleError("bundle has no in-memory model; load it first")
+    def _matrix(self, X: Any) -> np.ndarray:
         if isinstance(X, pd.DataFrame):
             if tuple(X.columns) != self.feature_names:
                 raise BundleError(
                     "feature order mismatch: use the exact feature_names stored in the bundle"
                 )
-            matrix = X.to_numpy()
+            return X.to_numpy()
+        matrix = np.asarray(X)
+        if matrix.ndim == 2 and matrix.shape[1] != len(self.feature_names):
+            raise BundleError(f"expected {len(self.feature_names)} features, got {matrix.shape[1]}")
+        return matrix
+
+    def predict(self, X: Any) -> np.ndarray:
+        if self.model is None:
+            raise BundleError("bundle has no in-memory model; load it first")
+        matrix = self._matrix(X)
+        if self.kind == "lightgbm_quantile":
+            if not isinstance(self.model, QuantileGbmModel):
+                raise BundleError("kind=lightgbm_quantile needs a QuantileGbmModel")
+            raw = np.asarray(self.model.predict(matrix), dtype=float)
+        elif self.kind == "lightgbm_classifier":
+            if not isinstance(self.model, GbmClassifierModel):
+                raise BundleError("kind=lightgbm_classifier needs a GbmClassifierModel")
+            raw = np.asarray(self.model.predict(matrix), dtype=float)
         else:
-            matrix = np.asarray(X)
-            if matrix.ndim == 2 and matrix.shape[1] != len(self.feature_names):
-                raise BundleError(
-                    f"expected {len(self.feature_names)} features, got {matrix.shape[1]}"
-                )
-        raw = np.asarray(self.model.predict(matrix), dtype=float)
+            raw = np.asarray(self.model.predict(matrix), dtype=float)
         return np.clip(raw - float(self.bias), 0.0, 100.0)
+
+    def predict_quantiles(self, X: Any) -> np.ndarray:
+        """Predict quantiles with shape ``(n, len(quantiles))`` (quantile bundles)."""
+        if self.kind != "lightgbm_quantile":
+            raise BundleError("predict_quantiles is only available for quantile bundles")
+        if self.model is None:
+            raise BundleError("bundle has no in-memory model; load it first")
+        if not isinstance(self.model, QuantileGbmModel):
+            raise BundleError("kind=lightgbm_quantile needs a QuantileGbmModel")
+        matrix = self._matrix(X)
+        quantiles = np.asarray(self.model.predict_quantiles(matrix), dtype=float)
+        return np.clip(quantiles - float(self.bias), 0.0, 100.0)
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        """Predict calibrated class probabilities ``(n, n_classes)``."""
+        if self.kind != "lightgbm_classifier":
+            raise BundleError("predict_proba is only available for classifier bundles")
+        if self.model is None:
+            raise BundleError("bundle has no in-memory model; load it first")
+        if not isinstance(self.model, GbmClassifierModel):
+            raise BundleError("kind=lightgbm_classifier needs a GbmClassifierModel")
+        matrix = self._matrix(X)
+        return self.model.predict_proba(matrix)
 
     def _scaler_payload(self) -> dict[str, Any]:
         if isinstance(self.model, RidgeModel):
@@ -87,16 +131,56 @@ class TabularModelBundle:
         """Write the bundle directory; return its path."""
         path = Path(path)
         path.mkdir(parents=True, exist_ok=True)
+        model_files_payload: list[dict[str, Any]] = []
+        extra_payload: dict[str, Any] = {}
         if self.kind == "lightgbm":
             if not isinstance(self.model, GbmModel):
                 raise BundleError("kind=lightgbm needs a GbmModel")
             model_file = LIGHTGBM_FILE
             self.model.save_native(path / model_file)
+            model_names = [model_file]
+        elif self.kind == "lightgbm_quantile":
+            if not isinstance(self.model, QuantileGbmModel):
+                raise BundleError("kind=lightgbm_quantile needs a QuantileGbmModel")
+            levels = tuple(float(q) for q in (self.quantiles or self.model.quantiles or ()))
+            model_levels = tuple(float(q) for q in (self.model.quantiles or ()))
+            if not levels or levels != model_levels:
+                raise BundleError("quantile bundle levels do not match the model")
+            written = self.model.save_native(path)
+            for level in levels:
+                filename = written.get(level) or quantile_model_filename(level)
+                model_files_payload.append({"level": level, "file": filename})
+            model_file = model_files_payload[0]["file"]
+            model_names = [entry["file"] for entry in model_files_payload]
+            extra_payload.update(
+                {
+                    "quantiles": list(levels),
+                    "model_files": model_files_payload,
+                }
+            )
+        elif self.kind == "lightgbm_classifier":
+            if not isinstance(self.model, GbmClassifierModel):
+                raise BundleError("kind=lightgbm_classifier needs a GbmClassifierModel")
+            model_file = CLASSIFIER_FILE
+            self.model.save_native(path / model_file)
+            model_names = [model_file]
+            labels = tuple(self.class_labels or CLASS_LABELS)
+            bins = tuple(float(edge) for edge in (self.bins or self.model.bins))
+            temperature = float(self.model.temperature)
+            extra_payload.update(
+                {
+                    "class_labels": list(labels),
+                    "bins": list(bins),
+                    "temperature": temperature,
+                    "calibration": dict(self.model.calibration or {}),
+                }
+            )
         elif self.kind == "ridge":
             if not isinstance(self.model, RidgeModel):
                 raise BundleError("kind=ridge needs a RidgeModel")
             model_file = RIDGE_FILE
             self.model.save(path / model_file)
+            model_names = [model_file]
         else:
             raise BundleError(f"unknown model kind {self.kind!r}")
 
@@ -105,7 +189,7 @@ class TabularModelBundle:
             json.dumps(self._scaler_payload(), indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        files = {name: _sha256(path / name) for name in (model_file, SCALER_FILE)}
+        files = {name: _sha256(path / name) for name in (*model_names, SCALER_FILE)}
         payload = {
             "bundle_version": BUNDLE_VERSION,
             "kind": self.kind,
@@ -118,6 +202,7 @@ class TabularModelBundle:
             "model_file": model_file,
             "scaler_file": SCALER_FILE,
             "sha256": files,
+            **extra_payload,
         }
         (path / BUNDLE_FILE).write_text(
             json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -144,10 +229,39 @@ class TabularModelBundle:
 
         feature_names = tuple(payload["feature_names"])
         kind = payload["kind"]
-        model_file = path / payload["model_file"]
+        quantiles: tuple[float, ...] = ()
+        class_labels: tuple[str, ...] = ()
+        bins: tuple[float, ...] = ()
+        temperature = float(payload.get("temperature", 1.0))
         if kind == "lightgbm":
-            model: RidgeModel | GbmModel = GbmModel.load_native(model_file, feature_names)
+            model_file = path / payload["model_file"]
+            model: RidgeModel | GbmModel | QuantileGbmModel | GbmClassifierModel = (
+                GbmModel.load_native(model_file, feature_names)
+            )
+        elif kind == "lightgbm_quantile":
+            entries = payload.get("model_files") or []
+            if not entries:
+                raise BundleError("quantile bundle is missing model_files")
+            files_map = {float(entry["level"]): path / str(entry["file"]) for entry in entries}
+            quantiles = tuple(
+                float(level) for level in (payload.get("quantiles") or files_map.keys())
+            )
+            if set(quantiles) != set(files_map):
+                raise BundleError("quantile bundle levels do not match model_files")
+            model = QuantileGbmModel.load_native(files_map, feature_names)
+        elif kind == "lightgbm_classifier":
+            model_file = path / payload["model_file"]
+            class_labels = tuple(str(label) for label in (payload.get("class_labels") or ()))
+            bins = tuple(float(edge) for edge in (payload.get("bins") or CLASS_BINS))
+            model = GbmClassifierModel.load_native(
+                model_file,
+                feature_names,
+                bins=bins,
+                temperature=temperature,
+                calibration=dict(payload.get("calibration") or {}),
+            )
         elif kind == "ridge":
+            model_file = path / payload["model_file"]
             model = RidgeModel.load(model_file)
             if model.feature_names != feature_names:
                 raise BundleError("ridge feature order does not match bundle.json")
@@ -163,4 +277,8 @@ class TabularModelBundle:
             metadata=dict(payload.get("metadata") or {}),
             model=model,
             bias=float(payload.get("bias", 0.0)),
+            quantiles=quantiles,
+            class_labels=class_labels,
+            bins=bins,
+            temperature=temperature,
         )
