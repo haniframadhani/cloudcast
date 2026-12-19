@@ -8,6 +8,7 @@ from typing import Any
 
 import pandas as pd
 
+from cloudcast.data.climate import maybe_site_climate_features
 from cloudcast.features.calendar import fixed_utc_offset_hours
 from cloudcast.features.lags import build_issue_features
 from cloudcast.utils.config import (
@@ -98,7 +99,14 @@ def build_site_features(
     site = load_site(site_id, base)
     config = load_features(base)
     table, source = load_interim(site_id, base)
-    frame, group_map = build_issue_features(table, config, site, feature_groups=feature_groups)
+    climate = maybe_site_climate_features(site_id, table.index, base)
+    frame, group_map = build_issue_features(
+        table,
+        config,
+        site,
+        feature_groups=feature_groups,
+        climate_features=climate,
+    )
     path = features_path(site_id, source, base)
     path.parent.mkdir(parents=True, exist_ok=True)
     frame.copy().reset_index().to_parquet(path, index=False)

@@ -4,7 +4,7 @@ Forecast future cloud cover (total and low/mid/high layers, in %) for a point
 location from Open-Meteo hourly history. Read `AGENTS.md` first, then
 `PLANNING.md`, `TASKS.md`, `DATA_SPEC.md`, `EVALUATION.md`, `RESULT_SPEC.md`.
 
-## Status (Phase 6 code ready — human-run experiments next)
+## Status (Phase 7 closed — Phase 8 packaging not started)
 
 Done: package skeleton, typed config loaders, device/seed/logging helpers,
 leakage guard, CLI `setup-check`, download + clean + quality report, calendar +
@@ -13,16 +13,23 @@ LightGBM per-horizon training with native bundles, baseline comparison,
 ablations and experiment logging, Phase 5 sequence models (GRU, LSTM, causal
 TCN, small Transformer; causal windows; train-only scaler; early
 stopping/LR schedule/gradient clipping; safetensors checkpoints and bundles;
-`compare-models`; CPU/GPU `benchmark`), and Phase 6 probabilistic forecasting:
-LightGBM quantile regression (10/50/90) and GRU pinball-loss quantiles,
+`compare-models`; CPU/GPU `benchmark`), Phase 6 probabilistic forecasting
+(LightGBM quantile regression 10/50/90 and GRU pinball-loss quantiles,
 LightGBM 4-class cloud-cover classification with validation-only temperature
 scaling, pinball/CRPS/80% interval coverage metrics, classification
-accuracy/Brier/log-loss/ECE/reliability metrics, and optional calibration plots
-under `experiments/<site_id>/<run_id>/plots/`. Phase 4/5 results and the
-Phase 6 handoff are in `TASKS.md`.
+accuracy/Brier/log-loss/ECE/reliability metrics, and optional calibration
+plots under `experiments/<site_id>/<run_id>/plots/`), and Phase 7 optional
+extensions: Previous Runs NWP post-processing features (T7.1), validation
+against station/satellite observations (T7.3), causal external climate indices
+ENSO/ONI + MJO (T7.4), and sequence multi-task learning with auxiliary targets
+(T7.5). T7.2 multi-site models are dropped by policy (one model per site).
+Phase 7 is closed (2026-12-19): the human-run experiments, observation
+validation and follow-up results are recorded in `TASKS.md` (NWP and climate
+features showed no measurable gain under the current split; multi-task has
+one seed only). Phase 4/5/6 results and the Phase 7 record are in `TASKS.md`.
 
-Next: the human installs the extras and runs the Phase 6 commands in
-`TASKS.md`; the agent does not run training/evaluation.
+Next: Phase 8 packaging (`export`/`promote`/`list-models`/`predict`) is not
+started. The human runs training/evaluation/validation; the agent does not.
 
 Not built yet: the packaging commands (`export`/`promote`/`list-models`/`predict`).
 Those CLI commands exist with their final options and stop with exit code 2.
@@ -76,8 +83,19 @@ in the git-ignored `LOCAL_ENVIRONMENT.md`, not in this README (AGENTS.md rule
 - `configs/variables.yaml` — Open-Meteo variable presets (`ml_core`,
   `cloud_only`, `full_hourly`, `cloud_daily`, `full_daily`).
 - `configs/features.yaml` — targets, horizons, lags, rolling windows, rolling
-  stats, exogenous lags and feature groups. The split purge gap is derived as
-  `max(horizons) + max(lags)` (192 h).
+  stats, exogenous lags and feature groups (including the optional `climate`
+  group). The split purge gap is derived as `max(horizons) + max(lags)` (192 h).
+- `configs/nwp.yaml` — Open-Meteo Previous Runs NWP download/clean settings
+  (`best_match`, leads 1–7 days by default); `configs/lgbm_nwp.yaml` enables
+  `use_nwp: true` for a LightGBM post-processing run.
+- `configs/climate.yaml` — ENSO/ONI and MJO RMM source URLs, conservative
+  release lags and optional `max_age_days`; raw/interim paths.
+- `configs/observations.yaml` — station/satellite observation source paths,
+  column names, cloud unit (`percent` or `fraction`), optional distance filter
+  and time tolerance for `validate-observations`.
+- `configs/gru_multitask.yaml` — GRU multi-task run with `auxiliary_targets`
+  (`precipitation`, `shortwave_radiation`), per-target `target_ranges` and
+  `target_weights`; primary cloud targets drive checkpoint selection.
 - `configs/train.yaml` — seed, requested device, validation/test years, PyTorch
   CPU thread count.
 - `configs/ridge_baseline.yaml`, `configs/lgbm_baseline.yaml` — one model run
@@ -113,16 +131,24 @@ python -m cloudcast setup-check
 python -m cloudcast download --site <site_id>          # raw CSVs + meta, git-ignored
 python -m cloudcast clean --site <site_id>             # raw CSVs -> interim parquet + quality JSON
 python -m cloudcast quality --site <site_id>           # by-year Markdown/JSON quality report
+python -m cloudcast download-climate --site <site_id>  # raw ONI/MJO files (--source repeatable)
+python -m cloudcast build-climate --site <site_id>     # -> data/<site_id>/interim/climate_indices.parquet
+python -m cloudcast download-nwp --site <site_id>      # Previous Runs raw chunks (--dry-run/--start-date/--end-date/--chunk-days)
+python -m cloudcast clean-nwp --site <site_id>         # -> data/<site_id>/interim/nwp_hourly.parquet
 python -m cloudcast features --site <site_id>          # -> data/<site_id>/processed/features_<source>.parquet
 python -m cloudcast train    --site <site_id> --config configs/lgbm_baseline.yaml --device auto
 python -m cloudcast train    --site <site_id> --config configs/gru_baseline.yaml --device auto --seed 0
-#   sequence configs: gru/lstm/tcn/transformer_baseline.yaml, gru_unbounded.yaml, gru_quantile.yaml
+#   sequence configs: gru/lstm/tcn/transformer_baseline.yaml, gru_unbounded.yaml,
+#   gru_quantile.yaml, gru_multitask.yaml
 #   --seed overrides the run seed (repeat for seeds 0/1/2); --resume <run_id> resumes
 python -m cloudcast train    --site <site_id> --config configs/lgbm_quantile.yaml --device auto
 python -m cloudcast train    --site <site_id> --config configs/lgbm_classification.yaml --device auto
+python -m cloudcast train    --site <site_id> --config configs/lgbm_nwp.yaml --device auto
 #   probabilistic runs add `probabilistic` metrics blocks and y_q* / y_prob_* columns;
 #   calibration plots go to experiments/<site_id>/<run_id>/plots/ when matplotlib is installed
 python -m cloudcast evaluate --site <site_id> --run <run_id>      # comparison vs baselines
+python -m cloudcast validate-observations --site <site_id> --run <run_id> --source station --target cloud_cover
+#   writes experiments/<site_id>/<run_id>/observation_validation_<source>.{json,md}
 python -m cloudcast compare-models --site <site_id>              # multi-seed/model mean ± std report
 python -m cloudcast benchmark --site <site_id> --config configs/gru_baseline.yaml --device auto
 python -m cloudcast ablate   --site <site_id> --config configs/lgbm_baseline.yaml   # validation only
@@ -146,6 +172,33 @@ coverage/width, per horizon); classification runs add `y_prob_<label>` and
 and reliability curves. Calibration plots are drawn lazily with headless
 matplotlib (`Agg`) into `plots/`; matplotlib is included in `.[dev]`, and if it
 is missing the plot step records a warning instead of failing the run.
+
+Phase 7 extension notes:
+- **NWP post-processing (T7.1).** `download-nwp`/`clean-nwp` build
+  `data/<site_id>/interim/nwp_hourly.parquet` with `nwp_{variable}_lead_{N}d`
+  columns from immutable Previous Runs chunks. `use_nwp: true` (see
+  `configs/lgbm_nwp.yaml`) adds per-horizon `nwp_*` features using the
+  smallest configured lead `N` with `24*N >= h`; the join is causal on
+  `(issue_time, horizon_h)` and rows before NWP coverage get NaN features with
+  a warning in the metrics record. Raw downloads are never overwritten.
+- **Climate indices (T7.4).** `download-climate`/`build-climate` parse NOAA ONI
+  and BoM MJO RMM into `climate_indices.parquet` with conservative
+  `available_from` timestamps; features are merged backward-only on issue time
+  (optional `max_age_days`), so no future index leaks into training. The
+  `climate` feature group is enabled in `configs/features.yaml` and skipped
+  silently when no interim climate file exists.
+- **Observation validation (T7.3).** Put station/satellite cloud observations
+  at the paths in `configs/observations.yaml` (CSV or parquet, percent or
+  fraction units, optional distance filter and nearest-time join), then run
+  `validate-observations` on a finished run to compare the model and
+  reanalysis against observations and to recompute probabilistic metrics with
+  observations as truth.
+- **Multi-task learning (T7.5).** `configs/gru_multitask.yaml` predicts the
+  primary cloud target plus auxiliary targets from `auxiliary_targets` with
+  per-target output ranges and loss weights. Checkpoint selection still uses
+  the primary cloud targets only; `metrics.json` records per-target
+  `target_metrics` and the multi-task configuration, while legacy single-target
+  configs and bundles are unchanged.
 
 ## Repository layout
 

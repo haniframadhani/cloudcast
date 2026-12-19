@@ -1,0 +1,26 @@
+# NWP post-processing inputs: Open-Meteo Previous Runs API (TASKS.md T7.1).
+# Each `previous_dayN` field is a model forecast valid at `valid_time` issued at
+# `valid_time - 24*N` hours; a lead is usable for horizon h only when 24*N >= h.
+api_url: https://previous-runs-api.open-meteo.com/v1/forecast
+model: best_match
+variables:
+  - cloud_cover
+  - cloud_cover_low
+  - cloud_cover_mid
+  - cloud_cover_high
+  - temperature_2m
+  - relative_humidity_2m
+  - pressure_msl
+  - wind_speed_10m
+  - precipitation
+lead_days: [1, 2, 3, 4, 5, 6, 7]
+start_date: "2024-01-01"         # null -> site start_date; Previous Runs archive starts ~2024
+end_date: null                   # null -> site end_date
+chunk_days: 365                  # split long ranges into yearly requests (0 = one request)
+sleep_seconds: 5.0              # pause between yearly chunks (avoid concurrent requests)
+retries: 5                      # extra attempts after a 429/5xx/network failure
+backoff_factor: 5.0             # exponential retry wait: 5s, 10s, 20s, 40s, 80s
+paths:
+  raw: data/{site_id}/raw/nwp
+  interim: data/{site_id}/interim
+  output_file: nwp_hourly.parquet

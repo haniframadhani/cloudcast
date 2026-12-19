@@ -4,11 +4,11 @@
 
 Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human decision. Update after every task.
 
-## Current state (handoff — 2026-12-17)
+## Current state (handoff — 2026-12-18)
 
-**Phases 4 and 5 are done (code, tests and the human-run multi-seed experiment grids). Phase 6 (probabilistic forecasting) code, configs and tests are ready; the human runs the Phase 6 experiments next (no Phase 6 metrics yet).**
+**Phases 4 and 5 are done (code, tests and human-run experiment grids). Phase 6 code and human-run results are recorded (quantile 80% coverage acceptance still fails). Phase 7 optional extensions (T7.1 NWP post-processing, T7.3 observation validation, T7.4 climate indices, T7.5 multi-task learning) are implemented, their human-run experiments are recorded, and Phase 7 is closed (2026-12-19). T7.1 showed no measurable gain under the current split, T7.3 validated against satellite and station observations, T7.4 showed no measurable gain, and T7.5 has a single seed only. T7.2 is dropped by policy. Phase 8 is not started.**
 
-- **Working tree**: the Phase 6 code, configs, tests and docs are uncommitted on top of the Phase 5 commit `7600660`. Phase 4 runs record `git_hash: 6e3820a`, Phase 5 runs `05a4eca`; commit Phase 6 before running so the Phase 6 experiment records carry a meaningful hash.
+- **Git state**: Phase 7 code, configs, tests, docs and experiment metadata are committed on top of the Phase 6 commit `5ed74f5` (close-out 2026-12-19). The Phase 7 human-run experiments ran before that commit, so their `git_hash` is `5ed74f5`; Phase 4 runs record `6e3820a`, Phase 5 `05a4eca`, Phase 6 `515b992`. All training/download/validation commands are human-run (AGENTS.md rule 11). Phase 8 is not started.
 - **Artifacts**: runs live in `experiments/<site_id>/<run_id>/` (`config.yaml`, `git_hash.txt`, `metrics.json`, `metrics.md`, `notes.md`, `predictions.parquet`, plus `comparison.json/md` after `evaluate --run`); ablations in `experiments/<site_id>/<run_id>_ablations/`; bundles in `models/<site_id>/<run_id>/<target>/h_XX/`. `models/` and `data/` are git-ignored. Experiment records are tracked **except `predictions.parquet`** (git-ignored: 134 MB of per-row output; the tracked metadata/comparison files are ~8 MB). Nothing is deleted from disk. `evaluate --run` needs `predictions.parquet`, so re-running a comparison requires re-training or keeping the local file.
 - **Phase 4 results** (all human-run, example site, `era5`, target `cloud_cover`, test 2024-01-01 → 2026-12-05, h=1–24, acceptance rule is h≥3):
   - Best point model: raw LightGBM L1 — baseline `20261214T040552Z_6e3820a` test MAE 13.564 (bias +5.95), search-long `20261215T090858Z_6e3820a` 13.540; tied within noise, prefer the simpler baseline. Ridge `20261214T035744Z_6e3820a` 14.588.
@@ -103,7 +103,7 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human dec
   - LightGBM remains better at h=1–2 (test h=1 5.69 vs 6.6–7.2 DL, h=2 8.52 vs 8.8–9.1), so a per-horizon hybrid would gain only ~0.05 MAE overall — not worth the extra production path.
   - Transformer seed 1 hit the epoch cap (`early_stopped=False`, best epoch 24/25); all other runs early-stopped. Raising `max_epochs` is the only untested lever, expected gain ≲0.03 MAE.
   - Bounded vs unbounded (seed 0 only, `gru_unbounded` `20261216T112443Z_05a4eca`): sigmoid 13.356 vs clip 13.883 test MAE and 22/22 vs 21/22 horizons — **keep `output: sigmoid`**; the clip variant is not being extended to 3 seeds.
-  - Run IDs — GRU seed 0/1/2: `20261216T090328Z`, `20261216T115910Z`, `20261216T132657Z`; LSTM: `20261216T093234Z`, `20261216T121217Z`, `20261216T134040Z`; TCN: `20261216T095656Z`, `20261216T122258Z`, `20261216T134921Z`; Transformer: `20261216T103959Z`, `20261216T125348Z`, `20261216T142148Z` (all `_05a4eca`). The duplicate GRU seed-0 run `20261216T110708Z_05a4eca` was removed from the experiment tree, so `compare-models` now reports 3 seeds for all four groups.
+  - Run IDs — GRU seed 0/1/2: `20261216T090328Z`, `20261216T115910Z`, `20261216T132657Z`; LSTM: `20261216T093234Z`, `20261216T121217Z`, `20261216T134040Z`; TCN: `20261216T095656Z`, `20261216T122258Z`, `20261216T134921Z`; Transformer: `20261216T103959Z`, `20261216T125348Z`, `20261216T142148Z` (all `_05a4eca`). The duplicate GRU seed-0 run `20261216T110708Z_05a4eca` was removed from the experiment tree, so `compare-models` now reports 3 seeds for all four groups; its orphan model bundle was also removed on 2026-12-19.
   - Still open: GPU benchmark (no GPU visible) and ONNX/onnxruntime export (Phase 8).
 - Code: `src/cloudcast/features/windows.py` (causal windows ending at `t0`, deterministic target-time calendar/solar features, train-only `WindowScaler`/`WindowedDataset`), `src/cloudcast/models/sequence.py` + `sequence_params.py` (GRU, LSTM, causal TCN, small Transformer; multi-horizon head; sigmoid×100/`clip`; masked L1/Huber/MSE), `models/checkpoint.py` (safetensors weights + optimizer, JSON metadata/RNG, no pickle), `models/sequence_bundle.py` (checksummed `weights.safetensors` + `scaler.json` + `bundle.json`), `train_sequence.py` (chronological split with 192 h purge, early stopping, Plateau/Cosine LR, gradient clipping, `num_threads`, `best`/`last` checkpoints, `--resume`, experiment record + `train_log.jsonl`), `compare_models.py` (multi-seed mean±sample std, deltas/skill vs Phase 4 LightGBM baseline), `benchmark.py` (synthetic CPU/GPU step timing).
 - Configs: `configs/gru_baseline.yaml`, `gru_unbounded.yaml` (`output: clip`), `lstm_baseline.yaml`, `tcn_baseline.yaml`, `transformer_baseline.yaml`; `configs/train.yaml` has `num_threads: 4`; `pyproject.toml` `.[dl]` adds `safetensors`. Weights/checkpoints/bundles stay git-ignored (`.gitignore`: `experiments/*/*/checkpoints/`, `models/*/*/`).
@@ -192,11 +192,50 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human dec
   Paste back: each run's `experiments/<site_id>/<run_id>/metrics.md` and the `probabilistic` blocks from `metrics.json` (plus `plots/` file list or the missing-matplotlib warning). Compare against the Phase 4 LightGBM / Phase 5 sequence baselines on the same split. No quantile/classification results are recorded until the human reports them.
 
 ## Phase 7 — Extensions (optional)
-- [ ] T7.1 **(H)** Post-process NWP forecasts using Historical Forecast / Previous Runs data
+**Status (2026-12-19): Phase 7 is closed.** Code, configs, default tests, CLI commands and the human-run experiments for T7.1, T7.3, T7.4 and T7.5 (seed 0) are recorded; T7.2 is dropped by policy. T7.1 is a negative/inconclusive result under the current split because NWP coverage starts after train/val; T7.4 shows no measurable gain; T7.5 has one seed only.
+- [x] T7.1 **(H)** Post-process NWP forecasts using Historical Forecast / Previous Runs data
+  - Implemented in `src/cloudcast/data/nwp.py`, `configs/nwp.yaml` and `configs/lgbm_nwp.yaml`; CLI `download-nwp` (with `--dry-run`) and `clean-nwp`. Raw immutable JSON chunks go under `data/<site_id>/raw/nwp/`; the cleaned interim table `data/<site_id>/interim/nwp_hourly.parquet` has columns `nwp_{variable}_lead_{N}d` (Open-Meteo Previous Runs `{variable}_previous_day{N}`). Config default uses the Previous Runs endpoint, `best_match`, leads 1–7 days, start 2024-01-01. Horizon features select the smallest configured lead with `24*N >= horizon_h` (issued at `valid_time - 24*N`) and join causally by `(issue_time, horizon_h)`; `nwp_*` feature columns are added per horizon when `use_nwp: true`. Missing interim data with `use_nwp: true` raises an error. Metrics/config records include `nwp`, `nwp_horizon_features` and a warning when NWP coverage starts after the train split (splits unchanged; NaN before coverage).
+  - Human-run commands:
+    ```sh
+    python -m cloudcast download-nwp --site <site_id> --dry-run    # inspect plan
+    python -m cloudcast download-nwp --site <site_id>
+    python -m cloudcast clean-nwp --site <site_id>
+    python -m cloudcast train --site <site_id> --config configs/lgbm_nwp.yaml --device auto
+    python -m cloudcast evaluate --site <site_id> --run <run_id>
+    ```
+    Paste back: each run's `metrics.md` / `metrics.json` (including `nwp` metadata, `nwp_horizon_features`, any coverage warning and per-horizon metrics) and `comparison.md`.
+  - Result (human-run, closed 2026-12-19): `20261218T104453Z_5ed74f5` (`configs/lgbm_nwp.yaml`) test MAE **13.558** (val 11.067); comparison test h≥3 MAE 14.155, beating persistence/climatology/diurnal persistence at 22/22 horizons. Paired bootstrap vs the Phase 4 LightGBM baseline `20261214T040552Z_6e3820a`: diff **−0.006** (95% CI −0.051…+0.036, p=0.72) → no measurable gain. The run also includes climate features, and its NWP features start at 2023-12-31, after the train split; all train/val NWP rows are NaN, so LightGBM cannot learn from them. Closed as no-gain; a 2024+ post-processing split is future work and would require a split change.
 - [ ] T7.2 ~~Multi-site model~~ dropped by policy: one model per location
-- [ ] T7.3 Validate against satellite or station cloud observations
-- [ ] T7.4 Add external climate indices (ENSO, MJO)
-- [ ] T7.5 Multi-task learning (cloud layers + precipitation + radiation)
+- [x] T7.3 Validate against satellite or station cloud observations
+  - Implemented in `src/cloudcast/validate_observations.py`, `configs/observations.yaml` and CLI `validate-observations`. Generic CSV/parquet observations with configurable time/cloud/latitude/longitude columns, percent or fraction cloud units (converted to percent), optional haversine distance filter using site coordinates, and optional nearest-time tolerance join. Reports point metrics vs observations, reanalysis model vs observations, and probabilistic metrics (reusing the probabilistic block with observations as truth) per split; writes `experiments/<site_id>/<run_id>/observation_validation_<source>.{json,md}`. Place observation files at the configured paths (`data/<site_id>/raw/observations/station_cloud.csv` / `satellite_cloud.parquet` by default) before running.
+  - Human-run command (after a run has `predictions.parquet`):
+    ```sh
+    python -m cloudcast validate-observations --site <site_id> --run <run_id> \
+      --source station --target cloud_cover
+    ```
+    Paste back: `experiments/<site_id>/<run_id>/observation_validation_<source>.md` and `.json`.
+  - Result (human-run, closed 2026-12-19): satellite proxy (`satellite_cloud.parquet`, NASA POWER SYN1DEG, 2024-01-01 → 2026-09-30) on `20261218T115539Z_5ed74f5`: test n=578,304, model MAE **14.777** vs reanalysis **14.284** (skill −0.035). Station (`station_cloud.csv`, NOAA ISD 96607 Temindung/Samarinda, ~80 km, 3-hourly SYNOP, 2024-01-01 → 2025-03-07, exact-time join): test n=44,520, model MAE **20.713** vs reanalysis **21.329** (skill +0.029); both run cloudier than the station (matched means 89.0/84.0 vs 71.8). Caveats: regional station, oktas×12.5 approximation, only part of the test split.
+- [x] T7.4 Add external climate indices (ENSO, MJO)
+  - Implemented in `src/cloudcast/data/climate.py`, `configs/climate.yaml` and feature group `climate` (enabled in `configs/features.yaml`); CLI `download-climate` (`--source` repeatable) and `build-climate`. Raw immutable files go under `data/<site_id>/raw/climate/`; the interim `climate_indices.parquet` records `valid_time` and `available_from`. ONI is assigned to the season's middle month and only available after season end + `release_lag_days` (default 45); MJO RMM is available at `valid_time + release_lag_days` (default 1). Features are merged backward-only by `available_from` (optionally age-limited by `max_age_days`) so no record is visible before release; missing config/interim skips climate features silently. Columns: `enso_oni`, `enso_oni_anom`, `mjo_rmm1`, `mjo_rmm2`, `mjo_amplitude`, `mjo_phase_sin`, `mjo_phase_cos`; `metrics.json` records `climate_features` when used. The climate group is wired into tabular issue features and sequence windows.
+  - Human-run commands:
+    ```sh
+    python -m cloudcast download-climate --site <site_id>
+    python -m cloudcast build-climate --site <site_id>
+    python -m cloudcast train --site <site_id> --config configs/lgbm_baseline.yaml --device auto
+    python -m cloudcast evaluate --site <site_id> --run <run_id>
+    ```
+    Paste back: `metrics.md` / `metrics.json` (including `climate_features`) and `comparison.md`; compare on the same split against the non-climate baseline.
+  - Result (human-run, closed 2026-12-19): climate features are in `20261218T104453Z_5ed74f5`; the paired bootstrap against the non-climate Phase 4 baseline `20261214T040552Z_6e3820a` gives diff −0.006 (95% CI −0.051…+0.036, p=0.72) → no measurable gain. (The same run's NWP features are unusable, so this is effectively the climate-only comparison.)
+- [x] T7.5 Multi-task learning (cloud layers + precipitation + radiation)
+  - Implemented in sequence config/training (`src/cloudcast/models/sequence.py`, `models/sequence_bundle.py`, `train_sequence.py`, `utils/config.py`) with `configs/gru_multitask.yaml`. Separate `auxiliary_targets` list (allowed subset `AUXILIARY_TARGETS`, excludes temperature) with per-target `target_ranges` and positive `target_weights`; per-target sigmoid mapped into each range, weighted masked loss, checkpoint selection MAE on primary cloud targets only, and per-target metrics recorded under `target_metrics` (plus `primary_targets`, `auxiliary_targets`, `target_ranges`, `target_weights` in metrics/config/fingerprint/bundle metadata). Default single-target runs and legacy bundles are unchanged. The sample config uses `targets: [cloud_cover]` and `auxiliary_targets: [precipitation, shortwave_radiation]`.
+  - Human-run commands:
+    ```sh
+    python -m cloudcast train --site <site_id> --config configs/gru_multitask.yaml --device auto --seed 0
+    # optional: --seed 1 / --seed 2
+    python -m cloudcast evaluate --site <site_id> --run <run_id>
+    ```
+    Paste back: each run's `metrics.md` / `metrics.json` (`primary_targets`, `auxiliary_targets`, `target_ranges`, `target_weights`, per-target `target_metrics`), bundle at `models/<site_id>/<run_id>/sequence/`, and `comparison.md`.
+  - Result (human-run, closed 2026-12-19): seed 0 `20261218T115539Z_5ed74f5` cloud test MAE **13.365** (RMSE 22.166, bias +6.608; val 11.249); comparison test h≥3 MAE 13.847, beats all three baselines at 22/22 horizons. Auxiliary targets: precipitation test MAE 0.306 (RMSE 0.834, bias −0.291), shortwave_radiation 37.938 (RMSE 73.879, bias +2.797). Compared with `gru_baseline` 3-seed mean 13.398 ± 0.073 this is within noise; seeds 1–2 were not run, so treat the multi-task result as provisional.
 
 ## Phase 8 — Packaging (M6)
 - [ ] T8.1 `predict` CLI: fetch latest data → forecast next 24–72 h, using only the exported bundle

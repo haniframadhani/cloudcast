@@ -1,0 +1,21 @@
+# External climate indices (TASKS.md T7.4).
+# Records are merged causally by `available_from` (valid_time + release_lag_days);
+# no record is used before its conservative release timestamp.
+enabled: true
+# Maximum age of the latest released record at issue time (days); null = keep latest.
+max_age_days: null
+sources:
+  oni:
+    format: oni                  # NOAA CPC ONI seasonal ASCII (SEAS YR TOTAL ANOM)
+    url: https://www.cpc.ncep.noaa.gov/data/indices/oni.ascii.txt
+    release_lag_days: 45         # conservative: seasonal index published weeks after season end
+    filename: oni.raw.txt
+  mjo:
+    format: bom                  # BoM RMM ASCII (YYYY MM DD RMM1 RMM2 PHASE AMPLITUDE)
+    url: https://www.bom.gov.au/clim_data/IDCKGEM000/rmm.74toRealtime.txt
+    release_lag_days: 1
+    filename: mjo_rmm.raw.txt
+paths:
+  raw: data/{site_id}/raw/climate
+  interim: data/{site_id}/interim
+  output_file: climate_indices.parquet

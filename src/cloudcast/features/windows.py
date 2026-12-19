@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -51,12 +51,15 @@ def build_sequence_channels(
     site: SiteConfig,
     *,
     feature_groups: dict[str, bool] | None = None,
+    climate_features: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict[str, str]]:
     """Build per-timestamp sequence channels from allowed historical variables.
 
     Every channel at timestamp ``t`` is either an observed variable at ``t`` or
     deterministic calendar/solar geometry at ``t``. A sequence window ending at
     ``t0`` therefore only reads times ``<= t0`` (DATA_SPEC.md §5).
+    ``climate_features`` is an optional causal frame aligned to timestamps (its
+    values are only visible from each record's release time onward).
     """
     index = as_utc(table.index)
     if not index.is_unique or not index.is_monotonic_increasing:
@@ -121,6 +124,15 @@ def build_sequence_channels(
         solar = solar_position(index, site.latitude, site.longitude, prefix="issue_")
         for name in solar.columns:
             put(name, solar[name], "solar")
+
+    if enabled["climate"] and climate_features is not None and not climate_features.empty:
+        climate = climate_features.copy()
+        climate.index = as_utc(climate.index)
+        if climate.index.has_duplicates:
+            raise ValueError("climate_features index must be unique")
+        climate = climate.reindex(index)
+        for name in climate.columns:
+            put(str(name), climate[name], "climate")
 
     if not columns:
         raise ValueError("no sequence channels were built; check the table columns and groups")
@@ -349,6 +361,7 @@ class SequenceData:
     target_feature_names: tuple[str, ...]
     horizons: tuple[int, ...]
     window_h: int
+    target_ranges: dict[str, tuple[float, float]] = field(default_factory=dict)
 
     def _padded_in_split(self, split_index: pd.Index) -> np.ndarray:
         mask = np.asarray(self.table_index.isin(as_utc(split_index)), dtype=bool)
@@ -443,17 +456,24 @@ def build_sequence_data(
     horizons: Iterable[int],
     window_h: int,
     feature_groups: dict[str, bool] | None = None,
+    climate_features: pd.DataFrame | None = None,
+    target_ranges: dict[str, tuple[float, float]] | None = None,
 ) -> SequenceData:
     """Build normalised sequence channels, target features and labels.
 
     The scaler is fitted on ``split.train`` only; validation and test values
-    never influence normalisation.
+    never influence normalisation. ``target_ranges`` optionally records the
+    physical output range of each target (defaults to ``[0, 100]``).
     """
     index = as_utc(table.index)
     table = table.copy()
     table.index = index
     channel_frame, group_map = build_sequence_channels(
-        table, config, site, feature_groups=feature_groups
+        table,
+        config,
+        site,
+        feature_groups=feature_groups,
+        climate_features=climate_features,
     )
     target_names = tuple(str(name) for name in targets)
     missing = [name for name in target_names if name not in table.columns]
@@ -469,6 +489,16 @@ def build_sequence_data(
     channels = scaler.transform(channel_frame.to_numpy(dtype=np.float32))
     target_features = build_target_features(index, config, site, feature_groups=feature_groups)
     target_values = table[list(target_names)].to_numpy(dtype=np.float32)
+    resolved_ranges: dict[str, tuple[float, float]] = {}
+    for name in target_names:
+        configured = (target_ranges or {}).get(name)
+        if configured is None:
+            resolved_ranges[name] = (0.0, 100.0)
+        else:
+            low, high = float(configured[0]), float(configured[1])
+            if not low < high:
+                raise ValueError(f"target range for {name!r} must satisfy low < high")
+            resolved_ranges[name] = (low, high)
     dataset = SequenceData(
         table_index=index,
         channels=channels,
@@ -481,5 +511,6 @@ def build_sequence_data(
         target_feature_names=tuple(target_features.columns),
         horizons=horizon_tuple,
         window_h=int(window_h),
+        target_ranges=resolved_ranges,
     )
     return dataset

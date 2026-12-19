@@ -12,6 +12,11 @@ __pycache__/
 
 # Downloaded Open-Meteo data (raw files are immutable, see AGENTS.md rule 6)
 data/*/raw/api/
+# Phase 7 downloads and observation exports (raw files are immutable)
+data/*/raw/climate/
+data/*/raw/nwp/
+data/*/raw/observations/
+data/raw/observations/
 # Derived data (rebuilt from raw downloads; keep the repo slim)
 data/*/interim/
 data/*/processed/

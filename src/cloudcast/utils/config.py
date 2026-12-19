@@ -7,7 +7,7 @@ Dates are calendar dates as written in the site config.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -51,8 +51,34 @@ FEATURE_GROUPS = (
     "radiation",
     "calendar",
     "solar",
+    "climate",
 )
 ROLLING_STATS = ("mean", "std", "min", "max")
+# Non-cloud targets that must be declared explicitly for sequence multi-task runs.
+AUXILIARY_TARGETS = (
+    "precipitation",
+    "rain",
+    "snowfall",
+    "shortwave_radiation",
+    "direct_radiation",
+    "diffuse_radiation",
+    "direct_normal_irradiance",
+    "sunshine_duration",
+)
+DEFAULT_TARGET_RANGES: dict[str, tuple[float, float]] = {
+    "cloud_cover": (0.0, 100.0),
+    "cloud_cover_low": (0.0, 100.0),
+    "cloud_cover_mid": (0.0, 100.0),
+    "cloud_cover_high": (0.0, 100.0),
+    "precipitation": (0.0, 100.0),
+    "rain": (0.0, 100.0),
+    "snowfall": (0.0, 100.0),
+    "shortwave_radiation": (0.0, 1500.0),
+    "direct_radiation": (0.0, 1200.0),
+    "diffuse_radiation": (0.0, 600.0),
+    "direct_normal_irradiance": (0.0, 1200.0),
+    "sunshine_duration": (0.0, 3600.0),
+}
 
 
 class ConfigError(ValueError):
@@ -506,6 +532,7 @@ class ModelConfig:
     task: str = "regression"
     quantiles: tuple[float, ...] = ()
     calibration: str = "none"
+    use_nwp: bool = False
 
     @property
     def experiment_name(self) -> str:
@@ -636,6 +663,7 @@ def load_model_config(path: Path, root: Path | None = None) -> ModelConfig:
     calibrate_bias = _as_bool(raw.get("calibrate_bias", False), "calibrate_bias", path)
     if calibrate_bias and task != "regression":
         raise ConfigError(f"{path}: calibrate_bias is only supported for task: regression")
+    use_nwp = _as_bool(raw.get("use_nwp", False), "use_nwp", path)
 
     return ModelConfig(
         model=model,
@@ -656,6 +684,7 @@ def load_model_config(path: Path, root: Path | None = None) -> ModelConfig:
         task=task,
         quantiles=quantiles,
         calibration=calibration,
+        use_nwp=use_nwp,
     )
 
 
@@ -693,6 +722,9 @@ class DeepModelConfig:
     feature_groups: dict[str, bool]
     seed: int | None
     quantiles: tuple[float, ...] = ()
+    auxiliary_targets: tuple[str, ...] = ()
+    target_ranges: dict[str, tuple[float, float]] = field(default_factory=dict)
+    target_weights: dict[str, float] = field(default_factory=dict)
 
     @property
     def experiment_name(self) -> str:
@@ -721,6 +753,312 @@ def read_model_name(path: Path, root: Path | None = None) -> str:
     if not model:
         raise ConfigError(f"{resolve_config_path(path, root)}: model is required")
     return model
+
+
+def _as_target_ranges(value: Any, path: Path) -> dict[str, tuple[float, float]]:
+    """Parse optional ``target -> (low, high)`` output ranges."""
+    if value in (None, ""):
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"{path}: target_ranges must be a mapping, got {value!r}")
+    known = set(TARGETS) | set(AUXILIARY_TARGETS)
+    ranges: dict[str, tuple[float, float]] = {}
+    for name, bounds in value.items():
+        target = str(name).strip()
+        if target not in known:
+            raise ConfigError(
+                f"{path}: unknown target {target!r} in target_ranges; allowed: {sorted(known)}"
+            )
+        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+            raise ConfigError(f"{path}: target_ranges.{target} must be [low, high], got {bounds!r}")
+        low = _as_float(bounds[0], f"target_ranges.{target}[0]", path)
+        high = _as_float(bounds[1], f"target_ranges.{target}[1]", path)
+        if not low < high:
+            raise ConfigError(
+                f"{path}: target_ranges.{target} must satisfy low < high, got ({low}, {high})"
+            )
+        ranges[target] = (low, high)
+    return ranges
+
+
+def _as_target_weights(value: Any, path: Path) -> dict[str, float]:
+    """Parse optional positive per-target loss weights."""
+    if value in (None, ""):
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"{path}: target_weights must be a mapping, got {value!r}")
+    known = set(TARGETS) | set(AUXILIARY_TARGETS)
+    weights: dict[str, float] = {}
+    for name, raw_weight in value.items():
+        target = str(name).strip()
+        if target not in known:
+            raise ConfigError(
+                f"{path}: unknown target {target!r} in target_weights; allowed: {sorted(known)}"
+            )
+        weight = _as_float(raw_weight, f"target_weights.{target}", path)
+        if weight <= 0:
+            raise ConfigError(f"{path}: target_weights.{target} must be > 0, got {weight}")
+        weights[target] = weight
+    return weights
+
+
+def resolve_target_ranges(
+    config: DeepModelConfig, target_names: tuple[str, ...] | list[str]
+) -> dict[str, tuple[float, float]]:
+    """Return output ranges for every requested target (defaults by name)."""
+    resolved: dict[str, tuple[float, float]] = {}
+    for name in target_names:
+        configured = config.target_ranges.get(name)
+        if configured is not None:
+            resolved[name] = (float(configured[0]), float(configured[1]))
+        elif name in DEFAULT_TARGET_RANGES:
+            low, high = DEFAULT_TARGET_RANGES[name]
+            resolved[name] = (float(low), float(high))
+        else:
+            resolved[name] = (0.0, 100.0)
+    return resolved
+
+
+def resolve_target_weights(
+    config: DeepModelConfig, target_names: tuple[str, ...] | list[str]
+) -> dict[str, float]:
+    """Return loss weights for every requested target (default 1.0)."""
+    return {name: float(config.target_weights.get(name, 1.0)) for name in target_names}
+
+
+@dataclass(frozen=True)
+class NwpConfig:
+    """Phase 7 NWP post-processing config (Open-Meteo Previous Runs API)."""
+
+    api_url: str
+    model: str
+    variables: tuple[str, ...]
+    lead_days: tuple[int, ...]
+    start_date: date | None
+    end_date: date | None
+    chunk_days: int
+    sleep_seconds: float
+    retries: int
+    backoff_factor: float
+    raw_dir: str
+    interim_dir: str
+    output_file: str
+
+
+def load_nwp(root: Path | None = None) -> NwpConfig:
+    """Load and validate ``configs/nwp.yaml``."""
+    base = Path(root) if root is not None else project_root()
+    path = base / "configs" / "nwp.yaml"
+    raw = load_yaml(path)
+
+    api_url = str(
+        raw.get("api_url") or "https://previous-runs-api.open-meteo.com/v1/forecast"
+    ).strip()
+    model = str(raw.get("model") or "best_match").strip()
+    if not model:
+        raise ConfigError(f"{path}: model is required")
+    variables = tuple(str(v).strip() for v in raw.get("variables") or ())
+    if not variables:
+        raise ConfigError(f"{path}: variables must be a non-empty list")
+    leads = _as_positive_ints(raw.get("lead_days"), "lead_days", path)
+    if max(leads) > 7:
+        raise ConfigError(f"{path}: lead_days must be <= 7 (previous_day1..7), got {leads}")
+    start_date = (
+        None
+        if raw.get("start_date") in (None, "")
+        else _as_date(raw["start_date"], "start_date", path)
+    )
+    end_date = (
+        None if raw.get("end_date") in (None, "") else _as_date(raw["end_date"], "end_date", path)
+    )
+    chunk_days = _as_int(raw.get("chunk_days", 365), "chunk_days", path)
+    if chunk_days < 0:
+        raise ConfigError(f"{path}: chunk_days must be >= 0, got {chunk_days}")
+    sleep_seconds = _as_float(raw.get("sleep_seconds", 5.0), "sleep_seconds", path)
+    if sleep_seconds < 0:
+        raise ConfigError(f"{path}: sleep_seconds must be >= 0")
+    retries = _as_int(raw.get("retries", 5), "retries", path)
+    if retries < 0:
+        raise ConfigError(f"{path}: retries must be >= 0")
+    backoff = _as_float(raw.get("backoff_factor", 5.0), "backoff_factor", path)
+    if backoff < 0:
+        raise ConfigError(f"{path}: backoff_factor must be >= 0")
+    paths = raw.get("paths") or {}
+    return NwpConfig(
+        api_url=api_url,
+        model=model,
+        variables=variables,
+        lead_days=leads,
+        start_date=start_date,
+        end_date=end_date,
+        chunk_days=chunk_days,
+        sleep_seconds=sleep_seconds,
+        retries=retries,
+        backoff_factor=backoff,
+        raw_dir=str(paths.get("raw") or "data/{site_id}/raw/nwp"),
+        interim_dir=str(paths.get("interim") or "data/{site_id}/interim"),
+        output_file=str(paths.get("output_file") or "nwp_hourly.parquet"),
+    )
+
+
+@dataclass(frozen=True)
+class ClimateSourceConfig:
+    """One external index source (ONI or MJO RMM)."""
+
+    name: str
+    format: str
+    url: str
+    release_lag_days: int
+    filename: str
+
+
+@dataclass(frozen=True)
+class ClimateConfig:
+    """External climate-index config (T4.4/T7.4)."""
+
+    enabled: bool
+    sources: dict[str, ClimateSourceConfig]
+    max_age_days: int | None
+    raw_dir: str
+    interim_dir: str
+    output_file: str
+
+
+def load_climate(root: Path | None = None) -> ClimateConfig:
+    """Load and validate ``configs/climate.yaml``."""
+    base = Path(root) if root is not None else project_root()
+    path = base / "configs" / "climate.yaml"
+    raw = load_yaml(path)
+    enabled = _as_bool(raw.get("enabled", True), "enabled", path)
+    raw_sources = raw.get("sources") or {}
+    if not isinstance(raw_sources, dict) or not raw_sources:
+        raise ConfigError(f"{path}: sources must be a non-empty mapping")
+    sources: dict[str, ClimateSourceConfig] = {}
+    for name, source in raw_sources.items():
+        key = str(name).strip()
+        if not isinstance(source, dict):
+            raise ConfigError(f"{path}: sources.{key} must be a mapping")
+        fmt = str(source.get("format") or key).strip().lower()
+        if fmt not in ("oni", "bom"):
+            raise ConfigError(f"{path}: sources.{key}.format must be oni or bom, got {fmt!r}")
+        url = str(source.get("url") or "").strip()
+        if not url:
+            raise ConfigError(f"{path}: sources.{key}.url is required")
+        lag = _as_int(
+            source.get("release_lag_days", 30 if fmt == "oni" else 1),
+            f"sources.{key}.release_lag_days",
+            path,
+        )
+        if lag < 0:
+            raise ConfigError(f"{path}: sources.{key}.release_lag_days must be >= 0")
+        filename = str(source.get("filename") or f"{key}.raw.txt").strip()
+        sources[key] = ClimateSourceConfig(
+            name=key,
+            format=fmt,
+            url=url,
+            release_lag_days=lag,
+            filename=filename,
+        )
+    max_age_value = raw.get("max_age_days")
+    max_age = None if max_age_value in (None, "") else _as_int(max_age_value, "max_age_days", path)
+    if max_age is not None and max_age < 1:
+        raise ConfigError(f"{path}: max_age_days must be >= 1 or null")
+    paths = raw.get("paths") or {}
+    return ClimateConfig(
+        enabled=enabled,
+        sources=sources,
+        max_age_days=max_age,
+        raw_dir=str(paths.get("raw") or "data/{site_id}/raw/climate"),
+        interim_dir=str(paths.get("interim") or "data/{site_id}/interim"),
+        output_file=str(paths.get("output_file") or "climate_indices.parquet"),
+    )
+
+
+@dataclass(frozen=True)
+class ObservationSourceConfig:
+    """One observation source definition for T7.3 validation."""
+
+    name: str
+    path: str
+    time_column: str
+    cloud_column: str
+    cloud_unit: str
+    latitude_column: str | None
+    longitude_column: str | None
+    max_distance_km: float | None
+    time_tolerance_minutes: int
+
+
+@dataclass(frozen=True)
+class ObservationsConfig:
+    """Named observation sources for validation (T7.3)."""
+
+    default_source: str | None
+    sources: dict[str, ObservationSourceConfig]
+
+
+def load_observations(root: Path | None = None) -> ObservationsConfig:
+    """Load and validate ``configs/observations.yaml``."""
+    base = Path(root) if root is not None else project_root()
+    path = base / "configs" / "observations.yaml"
+    raw = load_yaml(path)
+    raw_sources = raw.get("sources") or {}
+    if not isinstance(raw_sources, dict) or not raw_sources:
+        raise ConfigError(f"{path}: sources must be a non-empty mapping")
+    sources: dict[str, ObservationSourceConfig] = {}
+    for name, source in raw_sources.items():
+        key = str(name).strip()
+        if not isinstance(source, dict):
+            raise ConfigError(f"{path}: sources.{key} must be a mapping")
+        source_path = str(source.get("path") or "").strip()
+        if not source_path:
+            raise ConfigError(f"{path}: sources.{key}.path is required")
+        unit = str(source.get("cloud_unit") or "percent").strip().lower()
+        if unit not in ("percent", "fraction"):
+            raise ConfigError(
+                f"{path}: sources.{key}.cloud_unit must be percent or fraction, got {unit!r}"
+            )
+        distance = source.get("max_distance_km")
+        max_distance = (
+            None
+            if distance in (None, "")
+            else _as_float(distance, f"sources.{key}.max_distance_km", path)
+        )
+        if max_distance is not None and max_distance <= 0:
+            raise ConfigError(f"{path}: sources.{key}.max_distance_km must be > 0 or null")
+        tolerance = _as_int(
+            source.get("time_tolerance_minutes", 0),
+            f"sources.{key}.time_tolerance_minutes",
+            path,
+        )
+        if tolerance < 0:
+            raise ConfigError(f"{path}: sources.{key}.time_tolerance_minutes must be >= 0")
+        sources[key] = ObservationSourceConfig(
+            name=key,
+            path=source_path,
+            time_column=str(source.get("time_column") or "time_utc").strip(),
+            cloud_column=str(source.get("cloud_column") or "cloud_cover").strip(),
+            cloud_unit=unit,
+            latitude_column=(
+                None
+                if source.get("latitude_column") in (None, "")
+                else str(source.get("latitude_column")).strip()
+            ),
+            longitude_column=(
+                None
+                if source.get("longitude_column") in (None, "")
+                else str(source.get("longitude_column")).strip()
+            ),
+            max_distance_km=max_distance,
+            time_tolerance_minutes=tolerance,
+        )
+    default_value = raw.get("default_source")
+    default_source = None if default_value in (None, "") else str(default_value).strip()
+    if default_source is not None and default_source not in sources:
+        raise ConfigError(
+            f"{path}: default_source {default_source!r} is not in sources {sorted(sources)}"
+        )
+    return ObservationsConfig(default_source=default_source, sources=sources)
 
 
 def _as_optional_positive_int(value: Any, key: str, path: Path) -> int | None:
@@ -785,6 +1123,20 @@ def load_deep_model_config(path: Path, root: Path | None = None) -> DeepModelCon
     unknown_targets = sorted(set(targets) - set(TARGETS))
     if unknown_targets:
         raise ConfigError(f"{path}: targets must be a subset of {list(TARGETS)}, got {targets}")
+
+    auxiliary_targets = tuple(str(t).strip() for t in raw.get("auxiliary_targets") or ())
+    unknown_auxiliary = sorted(set(auxiliary_targets) - set(AUXILIARY_TARGETS))
+    if unknown_auxiliary:
+        raise ConfigError(
+            f"{path}: auxiliary_targets must be a subset of {list(AUXILIARY_TARGETS)}, "
+            f"got {auxiliary_targets}"
+        )
+    overlap = sorted(set(auxiliary_targets) & set(targets))
+    if overlap:
+        raise ConfigError(f"{path}: auxiliary_targets overlap targets: {overlap}")
+
+    target_ranges = _as_target_ranges(raw.get("target_ranges"), path)
+    target_weights = _as_target_weights(raw.get("target_weights"), path)
 
     name_value = raw.get("name")
     name = None if name_value in (None, "") else str(name_value).strip()
@@ -904,4 +1256,7 @@ def load_deep_model_config(path: Path, root: Path | None = None) -> DeepModelCon
         feature_groups=feature_groups,
         seed=seed,
         quantiles=quantiles,
+        auxiliary_targets=auxiliary_targets,
+        target_ranges=target_ranges,
+        target_weights=target_weights,
     )

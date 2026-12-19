@@ -23,6 +23,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from cloudcast.data.climate import maybe_site_climate_features
 from cloudcast.features.build import load_interim
 from cloudcast.features.windows import SequenceData, WindowedDataset, build_sequence_data
 from cloudcast.models.checkpoint import (
@@ -57,6 +58,8 @@ from cloudcast.utils.config import (
     load_site,
     load_train,
     project_root,
+    resolve_target_ranges,
+    resolve_target_weights,
 )
 from cloudcast.utils.device import get_device
 from cloudcast.utils.metrics import (
@@ -89,6 +92,13 @@ class SequenceContext:
     feature_groups: dict[str, bool]
     targets: tuple[str, ...]
     horizons: tuple[int, ...]
+    climate: pd.DataFrame | None = None
+
+    @property
+    def all_targets(self) -> tuple[str, ...]:
+        """Primary cloud targets followed by configured auxiliary targets."""
+        auxiliary = tuple(getattr(self.model, "auxiliary_targets", ()) or ())
+        return tuple(self.targets) + auxiliary
 
 
 def load_sequence_context(
@@ -115,6 +125,15 @@ def load_sequence_context(
     if feature_groups:
         groups.update({key: bool(value) for key, value in feature_groups.items()})
 
+    missed_auxiliary = [
+        name for name in getattr(model, "auxiliary_targets", ()) if name not in table.columns
+    ]
+    if missed_auxiliary:
+        raise SequenceError(
+            f"auxiliary target(s) missing from the interim table: {missed_auxiliary}; "
+            "download/clean the variables or remove them from auxiliary_targets"
+        )
+
     split = chronological_split(
         table.index,
         val_years=train.val_years,
@@ -126,6 +145,11 @@ def load_sequence_context(
     if not targets:
         raise SequenceError("no target column found; check configs/features.yaml")
     horizons = tuple(int(h) for h in features.horizons_h)
+    climate = (
+        maybe_site_climate_features(site_id, table.index, base)
+        if groups.get("climate", False)
+        else None
+    )
     return SequenceContext(
         site=site,
         data=data_cfg,
@@ -138,6 +162,7 @@ def load_sequence_context(
         feature_groups=groups,
         targets=targets,
         horizons=horizons,
+        climate=climate,
     )
 
 
@@ -168,6 +193,20 @@ def _fingerprint(ctx: SequenceContext, data: SequenceData, seed: int) -> str:
     }
     if ctx.model.quantiles:
         payload["quantiles"] = list(ctx.model.quantiles)
+    auxiliary = tuple(getattr(ctx.model, "auxiliary_targets", ()) or ())
+    if auxiliary:
+        payload["auxiliary_targets"] = list(auxiliary)
+    target_ranges = getattr(ctx.model, "target_ranges", None) or {}
+    if target_ranges:
+        payload["target_ranges"] = {
+            str(name): [float(bounds[0]), float(bounds[1])]
+            for name, bounds in target_ranges.items()
+        }
+    target_weights = getattr(ctx.model, "target_weights", None) or {}
+    if target_weights:
+        payload["target_weights"] = {
+            str(name): float(weight) for name, weight in target_weights.items()
+        }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -278,16 +317,67 @@ def _median_quantile_index(levels: tuple[float, ...]) -> int:
     raise SequenceError("quantiles must include 0.5 for the point forecast")
 
 
+def _ordered_target_ranges(data: SequenceData) -> tuple[tuple[float, float], ...]:
+    return tuple(data.target_ranges.get(name, (0.0, 100.0)) for name in data.target_names)
+
+
+def _target_weight_vector(
+    config: DeepModelConfig,
+    target_names: tuple[str, ...],
+) -> list[float] | None:
+    """Per-target loss weights, or None when every weight is the default 1.0."""
+    resolved = resolve_target_weights(config, target_names)
+    values = [float(resolved[name]) for name in target_names]
+    if all(abs(weight - 1.0) <= 1e-12 for weight in values):
+        return None
+    return values
+
+
+def _clamp_to_ranges(
+    torch,
+    tensor,
+    target_ranges: tuple[tuple[float, float], ...],
+):
+    shape = (1, len(target_ranges)) + (1,) * (tensor.ndim - 2)
+    low = torch.tensor(
+        [bounds[0] for bounds in target_ranges],
+        dtype=tensor.dtype,
+        device=tensor.device,
+    ).view(shape)
+    high = torch.tensor(
+        [bounds[1] for bounds in target_ranges],
+        dtype=tensor.dtype,
+        device=tensor.device,
+    ).view(shape)
+    return torch.minimum(torch.maximum(tensor, low), high)
+
+
+def _label_count(torch, mask_f, target_weights: list[float] | None) -> float:
+    if target_weights is None:
+        return float(mask_f.sum().detach().cpu())
+    weight = torch.as_tensor(
+        target_weights,
+        dtype=mask_f.dtype,
+        device=mask_f.device,
+    ).view(1, -1, 1)
+    return float((mask_f * weight).sum().detach().cpu())
+
+
 def _evaluate_loss_and_mae(
     torch,
     model,
     loader,
     device: str,
     config: DeepModelConfig,
+    *,
+    target_weights: list[float] | None = None,
+    target_ranges: tuple[tuple[float, float], ...] | None = None,
+    primary_target_count: int | None = None,
 ) -> dict[str, float]:
     model.eval()
     loss_sum = 0.0
     loss_count = 0.0
+    raw_count = 0.0
     abs_sum = 0.0
     abs_count = 0.0
     median_index = _median_quantile_index(config.quantiles) if config.quantiles else None
@@ -296,7 +386,8 @@ def _evaluate_loss_and_mae(
             x, target_features, y, mask = _move_batch(batch, device)
             prediction = model(x, target_features)
             mask_f = mask.to(dtype=prediction.dtype)
-            count = float(mask_f.sum().detach().cpu())
+            raw_count += float(mask_f.sum().detach().cpu())
+            count = _label_count(torch, mask_f, target_weights)
             if count <= 0.0:
                 continue
             loss = masked_loss(
@@ -306,16 +397,33 @@ def _evaluate_loss_and_mae(
                 loss=config.loss,
                 huber_delta=config.huber_delta,
                 quantile_levels=config.quantiles or None,
+                target_weights=target_weights,
             )
             loss_sum += float(loss.detach().cpu()) * count
             loss_count += count
             point = prediction[..., median_index] if median_index is not None else prediction
-            clipped = point.clamp(0.0, 100.0)
-            abs_sum += float(((clipped - y).abs() * mask_f).sum().detach().cpu())
-            abs_count += count
+            if target_ranges is not None:
+                clipped = _clamp_to_ranges(torch, point, target_ranges)
+            else:
+                clipped = point.clamp(0.0, 100.0)
+            if primary_target_count is not None:
+                clipped = clipped[:, :primary_target_count, :]
+                y_eval = y[:, :primary_target_count, :]
+                mask_eval = mask_f[:, :primary_target_count, :]
+            else:
+                y_eval = y
+                mask_eval = mask_f
+            abs_sum += float(((clipped - y_eval).abs() * mask_eval).sum().detach().cpu())
+            abs_count += float(mask_eval.sum().detach().cpu())
     if loss_count <= 0.0:
         raise SequenceError("validation batch has no valid labels")
-    return {"loss": loss_sum / loss_count, "mae": abs_sum / abs_count, "count": int(abs_count)}
+    if abs_count <= 0.0:
+        raise SequenceError("validation split has no valid primary-target labels")
+    return {
+        "loss": loss_sum / loss_count,
+        "mae": abs_sum / abs_count,
+        "count": int(raw_count),
+    }
 
 
 def _predict_dataset(
@@ -435,13 +543,14 @@ def _metrics_for(
     splits: tuple[str, ...],
 ) -> dict[str, Any]:
     timezone = ctx.site.timezone if ctx.site.timezone != "auto" else None
+    all_targets = tuple(getattr(ctx, "all_targets", ctx.targets))
     report: dict[str, Any] = {}
     for split_name in splits:
         split_block = predictions[predictions["split"] == split_name]
         if split_block.empty:
             continue
         split_report: dict[str, Any] = {}
-        for target in ctx.targets:
+        for target in all_targets:
             block = split_block[split_block["target"] == target]
             if block.empty:
                 continue
@@ -479,7 +588,7 @@ def _metrics_for(
         report[split_name] = split_report
     # Reorient to target -> split -> report, matching Phase 4 metrics.json.
     by_target: dict[str, Any] = {}
-    for target in ctx.targets:
+    for target in all_targets:
         by_target[target] = {
             split_name: report[split_name][target]
             for split_name in splits
@@ -502,6 +611,7 @@ def _config_payload(
             "train": asdict(ctx.train),
             "model": asdict(ctx.model),
             "targets": list(data.target_names),
+            "primary_targets": list(ctx.targets),
             "horizons_h": list(data.horizons),
             "window_h": data.window_h,
             "channels": list(data.channel_names),
@@ -675,16 +785,22 @@ def run_sequence_training(
 
     set_seed(run_seed)
     torch.set_num_threads(int(config.num_threads))
+    all_targets = ctx.all_targets
     data = build_sequence_data(
         ctx.table,
         ctx.features,
         ctx.site,
         ctx.split,
-        targets=ctx.targets,
+        targets=all_targets,
         horizons=ctx.horizons,
         window_h=config.window_h,
         feature_groups=ctx.feature_groups,
+        climate_features=ctx.climate,
+        target_ranges=resolve_target_ranges(config, all_targets),
     )
+    target_weights = _target_weight_vector(config, data.target_names)
+    target_ranges = _ordered_target_ranges(data)
+    primary_target_count = len(ctx.targets)
     train_dataset = data.dataset_for(
         ctx.split.train,
         stride=config.train_stride_h,
@@ -732,6 +848,7 @@ def run_sequence_training(
         params=config.params,
         output_mode=config.output,
         quantile_levels=config.quantiles or None,
+        target_ranges=target_ranges,
     )
     parameter_count = count_parameters(model)
     model.to(device=resolved_device)
@@ -799,7 +916,7 @@ def run_sequence_training(
             x, target_features, y, mask = _move_batch(batch, resolved_device)
             prediction = model(x, target_features)
             mask_f = mask.to(dtype=prediction.dtype)
-            count = float(mask_f.sum().detach().cpu())
+            count = _label_count(torch, mask_f, target_weights)
             if count <= 0.0:
                 continue
             loss = masked_loss(
@@ -809,6 +926,7 @@ def run_sequence_training(
                 loss=config.loss,
                 huber_delta=config.huber_delta,
                 quantile_levels=config.quantiles or None,
+                target_weights=target_weights,
             )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -820,7 +938,16 @@ def run_sequence_training(
         if train_count <= 0.0:
             raise SequenceError("training split has no valid labels")
         train_loss = train_loss_sum / train_count
-        val_stats = _evaluate_loss_and_mae(torch, model, val_loader, resolved_device, config)
+        val_stats = _evaluate_loss_and_mae(
+            torch,
+            model,
+            val_loader,
+            resolved_device,
+            config,
+            target_weights=target_weights,
+            target_ranges=target_ranges,
+            primary_target_count=primary_target_count,
+        )
         val_loss = float(val_stats["loss"])
         val_mae = float(val_stats["mae"])
         score = val_loss if selection_metric == "val_loss" else val_mae
@@ -921,6 +1048,13 @@ def run_sequence_training(
         "purge_gap_h": ctx.features.purge_gap_h,
         "splits": ctx.split.boundaries(),
         "targets": list(data.target_names),
+        "primary_targets": list(ctx.targets),
+        "auxiliary_targets": list(getattr(config, "auxiliary_targets", ()) or ()),
+        "target_ranges": {
+            name: [float(bounds[0]), float(bounds[1])]
+            for name, bounds in data.target_ranges.items()
+        },
+        "target_weights": resolve_target_weights(config, data.target_names),
         "horizons_h": list(data.horizons),
         "window_h": int(data.window_h),
         "output": config.output,
@@ -979,6 +1113,7 @@ def run_sequence_training(
         target_names=data.target_names,
         horizons=data.horizons,
         scaler=data.scaler,
+        target_ranges=data.target_ranges,
         site={
             "site_id": ctx.site.site_id,
             "latitude": ctx.site.latitude,
@@ -989,6 +1124,9 @@ def run_sequence_training(
             "run_id": run_id,
             "task": metrics["task"],
             "quantiles": list(config.quantiles),
+            "primary_targets": list(ctx.targets),
+            "auxiliary_targets": list(getattr(config, "auxiliary_targets", ()) or ()),
+            "target_weights": resolve_target_weights(config, data.target_names),
             "source": ctx.source,
             "seed": run_seed,
             "purge_gap_h": ctx.features.purge_gap_h,

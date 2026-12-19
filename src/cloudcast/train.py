@@ -22,6 +22,8 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from cloudcast.data.climate import maybe_site_climate_features
+from cloudcast.data.nwp import NwpError, maybe_site_nwp_features
 from cloudcast.features.build import load_interim
 from cloudcast.features.dataset import build_direct_dataset, issue_index_for_targets
 from cloudcast.features.lags import build_issue_features
@@ -89,6 +91,9 @@ class TrainingContext:
     feature_groups: dict[str, bool]
     targets: tuple[str, ...]
     horizons: tuple[int, ...]
+    climate: pd.DataFrame | None = None
+    nwp: pd.DataFrame | None = None
+    nwp_config: Any | None = None
 
 
 def load_context(
@@ -116,7 +121,29 @@ def load_context(
     groups.update(model.feature_groups)
     if feature_groups:
         groups.update({key: bool(value) for key, value in feature_groups.items()})
-    issue, group_map = build_issue_features(table, features, site, feature_groups=groups)
+    climate = (
+        maybe_site_climate_features(site_id, table.index, base)
+        if groups.get("climate", False)
+        else None
+    )
+    issue, group_map = build_issue_features(
+        table,
+        features,
+        site,
+        feature_groups=groups,
+        climate_features=climate,
+    )
+    horizons = tuple(features.horizons_h)
+    nwp: pd.DataFrame | None = None
+    nwp_config = None
+    if model.use_nwp:
+        nwp_result = maybe_site_nwp_features(site_id, horizons, base)
+        if nwp_result is None:
+            raise NwpError(
+                "use_nwp is true but configs/nwp.yaml was not found; add the NWP config "
+                "and run `download-nwp` and `clean-nwp` first"
+            )
+        nwp, nwp_config = nwp_result
 
     split = chronological_split(
         table.index,
@@ -141,7 +168,10 @@ def load_context(
         split=split,
         feature_groups=groups,
         targets=targets,
-        horizons=tuple(features.horizons_h),
+        horizons=horizons,
+        climate=climate,
+        nwp=nwp,
+        nwp_config=nwp_config,
     )
 
 
@@ -173,6 +203,7 @@ def _dataset_for(
         issue_index=issue_index,
         targets=[target],
         feature_groups=feature_groups,
+        horizon_features=ctx.nwp,
     )
 
 
@@ -528,20 +559,34 @@ def _jsonable(value: Any) -> Any:
 
 
 def _config_payload(ctx: TrainingContext) -> dict[str, Any]:
-    return _jsonable(
-        {
-            "site": asdict(ctx.site),
-            "data": {"source": ctx.data.source, "interim_dir": ctx.data.interim_dir},
-            "features": asdict(ctx.features),
-            "train": asdict(ctx.train),
-            "model": asdict(ctx.model),
-            "targets": list(ctx.targets),
-            "horizons_h": list(ctx.horizons),
-            "feature_groups": ctx.feature_groups,
-            "purge_gap_h": ctx.features.purge_gap_h,
-            "splits": ctx.split.boundaries(),
+    payload = {
+        "site": asdict(ctx.site),
+        "data": {"source": ctx.data.source, "interim_dir": ctx.data.interim_dir},
+        "features": asdict(ctx.features),
+        "train": asdict(ctx.train),
+        "model": asdict(ctx.model),
+        "targets": list(ctx.targets),
+        "horizons_h": list(ctx.horizons),
+        "feature_groups": ctx.feature_groups,
+        "purge_gap_h": ctx.features.purge_gap_h,
+        "splits": ctx.split.boundaries(),
+    }
+    if ctx.climate is not None:
+        payload["climate_features"] = list(ctx.climate.columns)
+    if ctx.nwp_config is not None:
+        payload["nwp"] = {
+            "api_url": ctx.nwp_config.api_url,
+            "model": ctx.nwp_config.model,
+            "variables": list(ctx.nwp_config.variables),
+            "lead_days": [int(day) for day in ctx.nwp_config.lead_days],
+            "start_date": ctx.nwp_config.start_date,
+            "end_date": ctx.nwp_config.end_date,
         }
-    )
+    if ctx.nwp is not None:
+        payload["nwp_horizon_features"] = [
+            str(name) for name in ctx.nwp.columns if name not in ("issue_time", "horizon_h")
+        ]
+    return _jsonable(payload)
 
 
 def _render_metrics_md(metrics: dict[str, Any]) -> str:
@@ -750,7 +795,26 @@ def run_training(
         "shap_importance": shap,
         "training": training,
     }
+    if ctx.climate is not None:
+        metrics["climate_features"] = list(ctx.climate.columns)
+    if ctx.nwp_config is not None:
+        metrics["nwp"] = {
+            "model": ctx.nwp_config.model,
+            "variables": list(ctx.nwp_config.variables),
+            "lead_days": [int(day) for day in ctx.nwp_config.lead_days],
+        }
     warnings: list[str] = []
+    if ctx.nwp is not None and len(ctx.nwp):
+        issue_times = pd.to_datetime(ctx.nwp["issue_time"], utc=True)
+        nwp_start = issue_times.min()
+        train_issue = issue_times[issue_times >= ctx.split.train.min()]
+        if train_issue.empty or train_issue.min() > ctx.split.train.min():
+            warnings.append(
+                "NWP features start at "
+                f"{nwp_start.isoformat()} after the train split starts at "
+                f"{ctx.split.train.min().isoformat()}; rows before NWP coverage have "
+                "NaN NWP features (splits were not changed)"
+            )
     try:
         plot_paths = generate_calibration_plots(metrics, run_dir / "plots", ctx.model.task)
     except MissingDependencyError as exc:
@@ -795,7 +859,11 @@ def run_ablations(
         if variant is not None:
             groups_map[variant] = False
         issue, group_map = build_issue_features(
-            ctx.table, ctx.features, ctx.site, feature_groups=groups_map
+            ctx.table,
+            ctx.features,
+            ctx.site,
+            feature_groups=groups_map,
+            climate_features=ctx.climate,
         )
         variant_ctx = replace(ctx, issue=issue, group_map=group_map, feature_groups=groups_map)
         result = _train_target(variant_ctx, target, groups_map, splits=("val",), save_root=None)

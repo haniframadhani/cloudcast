@@ -1,0 +1,22 @@
+# Observation validation sources (TASKS.md T7.3).
+# Site facts stay in configs/sites/<site_id>.yaml; `{site_id}` is substituted in paths.
+default_source: station
+sources:
+  station:
+    path: data/{site_id}/raw/observations/station_cloud.csv
+    time_column: time_utc
+    cloud_column: cloud_cover
+    cloud_unit: percent          # percent (0-100) | fraction (0-1)
+    latitude_column: latitude    # optional; used with max_distance_km
+    longitude_column: longitude
+    max_distance_km: 100.0       # nearest SYNOP station is ~80 km from the site
+    time_tolerance_minutes: 0    # exact-hour join; 3-hourly SYNOP obs match on their grid
+  satellite:
+    path: data/{site_id}/raw/observations/satellite_cloud.parquet
+    time_column: time_utc
+    cloud_column: cloud_cover
+    cloud_unit: percent
+    latitude_column: null
+    longitude_column: null
+    max_distance_km: null
+    time_tolerance_minutes: 0

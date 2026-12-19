@@ -31,6 +31,11 @@ def test_help_lists_documented_commands() -> None:
     for command in (
         "setup-check",
         "download",
+        "download-climate",
+        "build-climate",
+        "download-nwp",
+        "clean-nwp",
+        "validate-observations",
         "clean",
         "features",
         "train",
@@ -142,3 +147,25 @@ def test_quality_without_interim_data_stops_cleanly() -> None:
     result = runner.invoke(app, ["quality", "--site", "no_such_site"])
     assert result.exit_code == 2
     assert "site config not found" in result.output
+
+
+def test_download_nwp_dry_run_makes_no_requests() -> None:
+    result = runner.invoke(app, ["download-nwp", "--site", _example_site_id(), "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert "dry run: no requests made" in result.output
+    assert "output dir:" in result.output
+    assert "leads=" in result.output
+
+
+def test_phase7_commands_report_missing_site() -> None:
+    commands = [
+        ["download-climate", "--site", "no_such_site"],
+        ["build-climate", "--site", "no_such_site"],
+        ["download-nwp", "--site", "no_such_site", "--dry-run"],
+        ["clean-nwp", "--site", "no_such_site"],
+        ["validate-observations", "--site", "no_such_site", "--run", "run_1"],
+    ]
+    for command in commands:
+        result = runner.invoke(app, command)
+        assert result.exit_code == 2, (command, result.output)
+        assert "site config not found" in result.output

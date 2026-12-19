@@ -140,6 +140,7 @@ def _model_classes() -> tuple[Any, ...]:
             params: dict[str, Any],
             output_mode: str,
             quantile_levels: Sequence[float] = (),
+            target_ranges: Sequence[Sequence[float]] | None = None,
         ):
             super().__init__()
             if output_mode not in OUTPUT_MODES:
@@ -155,6 +156,9 @@ def _model_classes() -> tuple[Any, ...]:
             self.quantile_levels = tuple(float(level) for level in quantile_levels)
             self.num_quantiles = len(self.quantile_levels) if self.quantile_levels else 1
             self.arch_params = dict(params)
+            # Plain Python attributes (not buffers) keep legacy state_dicts
+            # loadable while supporting per-target output ranges (T7.5).
+            self.target_ranges = _validate_target_ranges(self.num_targets, target_ranges)
             dropout = float(params["dropout"])
 
             if model_kind in ("gru", "lstm"):
@@ -206,6 +210,20 @@ def _model_classes() -> tuple[Any, ...]:
                 nn.Linear(head_hidden, self.num_targets * self.num_quantiles),
             )
 
+        def _range_tensors(self, out):
+            shape = (1, self.num_targets) + (1,) * (out.ndim - 2)
+            low = torch.tensor(
+                [bounds[0] for bounds in self.target_ranges],
+                dtype=out.dtype,
+                device=out.device,
+            ).view(shape)
+            high = torch.tensor(
+                [bounds[1] for bounds in self.target_ranges],
+                dtype=out.dtype,
+                device=out.device,
+            ).view(shape)
+            return low, high
+
         def _positional_encoding(self, length: int, dim: int, device, dtype):
             position = torch.arange(length, device=device, dtype=torch.float32).unsqueeze(1)
             div = torch.exp(
@@ -240,9 +258,10 @@ def _model_classes() -> tuple[Any, ...]:
             Shape is ``(batch, targets, horizons)`` for point models and
             ``(batch, targets, horizons, num_quantiles)`` when ``quantile_levels``
             are configured. For ``output_mode == "clip"`` values are unbounded
-            during training and clipped to [0, 100] by :meth:`predict_percent`/
-            the bundle at inference. For ``output_mode == "sigmoid"`` the head
-            output is ``100 * sigmoid``.
+            during training and clipped to each target's configured range by
+            :meth:`predict_percent`/the bundle at inference. For
+            ``output_mode == "sigmoid"`` the head output is mapped from [0, 1]
+            onto each target's configured range (default [0, 100]).
             """
             if x.ndim != 3 or x.shape[-1] != self.input_channels:
                 raise SequenceError(
@@ -274,18 +293,47 @@ def _model_classes() -> tuple[Any, ...]:
             if not self.quantile_levels:
                 out = out.squeeze(-1)
             if self.output_mode == "sigmoid":
-                out = 100.0 * torch.sigmoid(out)
+                low, high = self._range_tensors(out)
+                out = low + (high - low) * torch.sigmoid(out)
             return out
 
         def predict_percent(self, x, target_features):
-            """Forward pass clipped to [0, 100]; quantiles are sorted ascending."""
-            out = self.forward(x, target_features).clamp(0.0, 100.0)
+            """Forward pass clipped to each target range; quantiles sorted ascending."""
+            out = self.forward(x, target_features)
+            low, high = self._range_tensors(out)
+            out = torch.minimum(torch.maximum(out, low), high)
             if self.quantile_levels:
                 out, _ = torch.sort(out, dim=-1)
             return out
 
     _CLASSES = (SequenceForecaster,)
     return _CLASSES
+
+
+def _validate_target_ranges(
+    num_targets: int,
+    target_ranges: Sequence[Sequence[float]] | None,
+) -> tuple[tuple[float, float], ...]:
+    """Validate one ``(low, high)`` output range per target (default [0, 100])."""
+    count = int(num_targets)
+    if target_ranges is None:
+        return tuple((0.0, 100.0) for _ in range(count))
+    if len(target_ranges) != count:
+        raise SequenceError(
+            f"target_ranges must provide one (low, high) pair per target ({count}), "
+            f"got {len(target_ranges)}"
+        )
+    ranges: list[tuple[float, float]] = []
+    for bounds in target_ranges:
+        if not isinstance(bounds, Sequence) or isinstance(bounds, (str, bytes)) or len(bounds) != 2:
+            raise SequenceError(f"target range must be (low, high), got {bounds!r}")
+        low, high = float(bounds[0]), float(bounds[1])
+        if not np.isfinite(low) or not np.isfinite(high) or not low < high:
+            raise SequenceError(
+                f"target range must satisfy low < high and be finite, got {bounds!r}"
+            )
+        ranges.append((low, high))
+    return tuple(ranges)
 
 
 def _validate_quantile_levels(quantile_levels: Sequence[float] | None) -> tuple[float, ...]:
@@ -311,6 +359,7 @@ def build_sequence_model(
     params: dict[str, Any] | None = None,
     output_mode: str = "sigmoid",
     quantile_levels: Sequence[float] | None = None,
+    target_ranges: Sequence[Sequence[float]] | None = None,
 ) -> Any:
     """Build one sequence forecaster from a validated config."""
     resolved = resolve_architecture_params(model_kind, params)
@@ -321,6 +370,7 @@ def build_sequence_model(
     if target_feature_dim < 0:
         raise SequenceError("target_feature_dim must be >= 0")
     levels = _validate_quantile_levels(quantile_levels)
+    ranges = _validate_target_ranges(num_targets, target_ranges)
     (cls,) = _model_classes()
     return cls(
         model_kind=model_kind,
@@ -331,6 +381,7 @@ def build_sequence_model(
         params=resolved,
         output_mode=output_mode,
         quantile_levels=levels,
+        target_ranges=ranges,
     )
 
 
@@ -349,19 +400,32 @@ def masked_loss(
     loss: str = "l1",
     huber_delta: float = 1.0,
     quantile_levels: Sequence[float] | None = None,
+    target_weights: Sequence[float] | None = None,
 ) -> Any:
-    """Masked regression/quantile loss in percent units.
+    """Masked regression/quantile loss in percent/target units.
 
     For point losses, ``prediction``/``target`` have shape
     ``(batch, targets, horizons)``. For ``loss="pinball"`` predictions have
     shape ``(batch, targets, horizons, Q)`` with ``quantile_levels`` of length
     ``Q``; 3-D targets/masks are expanded along the quantile axis. ``mask`` is
     boolean and selects rows with a finite observed label inside the split.
-    Returns a scalar tensor (0 when the batch has no labels).
+    Optional positive ``target_weights`` (one per target) scale each target's
+    contribution; the denominator is the weighted label count. Returns a
+    scalar tensor (0 when the batch has no labels).
     """
     torch, _, F = require_torch()
     if loss not in LOSSES:
         raise SequenceError(f"loss must be one of {list(LOSSES)}, got {loss!r}")
+    weights: list[float] | None = None
+    if target_weights is not None:
+        weights = [float(weight) for weight in target_weights]
+        if len(weights) != int(prediction.shape[1]):
+            raise SequenceError(
+                f"target_weights must have one value per target ({prediction.shape[1]}), "
+                f"got {len(weights)}"
+            )
+        if any(not np.isfinite(weight) or weight <= 0.0 for weight in weights):
+            raise SequenceError(f"target_weights must be finite and > 0, got {weights}")
     if loss == "pinball":
         levels = _validate_quantile_levels(quantile_levels)
         if not levels:
@@ -382,6 +446,9 @@ def masked_loss(
         diff = target.to(dtype=prediction.dtype) - prediction
         elementwise = torch.maximum(q * diff, (q - 1.0) * diff)
         mask_f = mask.to(dtype=prediction.dtype)
+        if weights is not None:
+            weight = torch.as_tensor(weights, dtype=prediction.dtype, device=prediction.device)
+            mask_f = mask_f * weight.view(1, -1, 1, 1)
         total = (elementwise * mask_f).sum()
         count = mask_f.sum()
         if float(count.detach().cpu()) == 0.0:
@@ -390,6 +457,9 @@ def masked_loss(
     if quantile_levels:
         raise SequenceError("quantile_levels require loss: pinball")
     mask_f = mask.to(dtype=prediction.dtype)
+    if weights is not None:
+        weight = torch.as_tensor(weights, dtype=prediction.dtype, device=prediction.device)
+        mask_f = mask_f * weight.view(1, -1, 1)
     if loss == "l1":
         elementwise = F.l1_loss(prediction, target, reduction="none")
     elif loss == "mse":

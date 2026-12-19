@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -57,15 +57,27 @@ class SequenceModelBundle:
     model: Any | None = None
     device: str = "cpu"
     quantile_levels: tuple[float, ...] = ()
+    target_ranges: dict[str, tuple[float, float]] = field(default_factory=dict)
+
+    def _ordered_target_ranges(self) -> tuple[tuple[float, float], ...]:
+        ranges: list[tuple[float, float]] = []
+        for name in self.target_names:
+            bounds = self.target_ranges.get(name, (0.0, 100.0))
+            low, high = float(bounds[0]), float(bounds[1])
+            if not np.isfinite(low) or not np.isfinite(high) or not low < high:
+                raise BundleError(f"invalid target range for {name!r}: {bounds!r}")
+            ranges.append((low, high))
+        return tuple(ranges)
 
     def predict(self, windows_raw: Any, target_features: Any) -> np.ndarray:
-        """Normalise raw windows and return predictions in [0, 100] percent.
+        """Normalise raw windows and return predictions clipped per target range.
 
         ``windows_raw`` has shape ``(batch, window_h, channels)`` and
         ``target_features`` ``(batch, horizons, target_feature_count)``; both are
         converted with the train-fitted scaler (features are not scaled). Point
         bundles return ``(batch, targets, horizons)``; quantile bundles return
-        ``(batch, targets, horizons, num_quantiles)`` sorted ascending.
+        ``(batch, targets, horizons, num_quantiles)`` sorted ascending. Legacy
+        bundles without ``target_ranges`` clip to [0, 100].
         """
         if self.model is None:
             raise BundleError("bundle has no in-memory model; load it first")
@@ -95,7 +107,11 @@ class SequenceModelBundle:
         with torch.no_grad():
             predictions = self.model.predict_percent(x_tensor, tf_tensor)
         result = predictions.detach().cpu().numpy().astype(np.float64)
-        return np.clip(result, 0.0, 100.0)
+        ranges = self._ordered_target_ranges()
+        shape = (1, len(self.target_names)) + (1,) * (result.ndim - 2)
+        low = np.asarray([bounds[0] for bounds in ranges], dtype=np.float64).reshape(shape)
+        high = np.asarray([bounds[1] for bounds in ranges], dtype=np.float64).reshape(shape)
+        return np.minimum(np.maximum(result, low), high)
 
     def save(self, path: Path) -> Path:
         """Write weights, scaler and bundle metadata; return the directory."""
@@ -116,6 +132,10 @@ class SequenceModelBundle:
             WEIGHTS_FILE: _sha256(weights_path),
             SCALER_FILE: _sha256(scaler_path),
         }
+        target_ranges = {
+            name: [float(bounds[0]), float(bounds[1])]
+            for name, bounds in zip(self.target_names, self._ordered_target_ranges(), strict=False)
+        }
         payload = {
             "bundle_version": BUNDLE_VERSION,
             "model_kind": self.model_kind,
@@ -127,6 +147,7 @@ class SequenceModelBundle:
             "target_names": list(self.target_names),
             "horizons": [int(h) for h in self.horizons],
             "quantile_levels": [float(level) for level in self.quantile_levels],
+            "target_ranges": target_ranges,
             "site": self.site,
             "metadata": self.metadata,
             "model_file": WEIGHTS_FILE,
@@ -179,6 +200,20 @@ class SequenceModelBundle:
         target_names = tuple(str(name) for name in payload["target_names"])
         horizons = tuple(int(h) for h in payload["horizons"])
         quantile_levels = tuple(float(level) for level in (payload.get("quantile_levels") or ()))
+        raw_ranges = payload.get("target_ranges") or {}
+        if not isinstance(raw_ranges, dict):
+            raise BundleError("bundle target_ranges must be a mapping")
+        target_ranges: dict[str, tuple[float, float]] = {}
+        ordered_ranges: list[tuple[float, float]] = []
+        for name in target_names:
+            bounds = raw_ranges.get(name, [0.0, 100.0])
+            if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+                raise BundleError(f"bundle target_ranges.{name} must be [low, high]")
+            low, high = float(bounds[0]), float(bounds[1])
+            if not np.isfinite(low) or not np.isfinite(high) or not low < high:
+                raise BundleError(f"bundle target_ranges.{name} must satisfy low < high")
+            target_ranges[name] = (low, high)
+            ordered_ranges.append((low, high))
         model = build_sequence_model(
             str(payload["model_kind"]),
             input_channels=len(channel_names),
@@ -188,6 +223,7 @@ class SequenceModelBundle:
             params=dict(payload.get("arch_params") or {}),
             output_mode=str(payload.get("output", "sigmoid")),
             quantile_levels=quantile_levels,
+            target_ranges=ordered_ranges,
         )
         try:
             torch, _, _ = require_torch()
@@ -218,4 +254,5 @@ class SequenceModelBundle:
             model=model,
             device=str(device),
             quantile_levels=quantile_levels,
+            target_ranges=target_ranges,
         )

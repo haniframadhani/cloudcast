@@ -132,6 +132,7 @@ def build_issue_features(
     site: SiteConfig,
     *,
     feature_groups: dict[str, bool] | None = None,
+    climate_features: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict[str, str]]:
     """Build one row per issue time ``t0`` with fully causal features.
 
@@ -139,6 +140,11 @@ def build_issue_features(
     feature frame and a mapping ``feature name -> feature group`` (used for
     ablations and the experiment log). Missing raw columns are skipped, so the
     same code works with a reduced variable preset.
+
+    ``climate_features`` is an optional causal frame indexed by issue time (UTC)
+    produced by :mod:`cloudcast.data.climate`; columns already respect each
+    record's release timestamp, so they are copied as-is when the ``climate``
+    group is enabled.
     """
     index = as_utc(table.index)
     if not index.is_unique or not index.is_monotonic_increasing:
@@ -246,6 +252,15 @@ def build_issue_features(
         calendar = calendar_features(index, offset_hours, prefix="issue_")
         for name in calendar.columns:
             _put(columns, groups, name, calendar[name], "calendar")
+
+    if enabled["climate"] and climate_features is not None and not climate_features.empty:
+        climate = climate_features.copy()
+        climate.index = as_utc(climate.index)
+        if climate.index.has_duplicates:
+            raise ValueError("climate_features index must be unique")
+        climate = climate.reindex(index)
+        for name in climate.columns:
+            _put(columns, groups, str(name), climate[name].astype("float64"), "climate")
 
     if not columns:
         raise ValueError("no features were built; check the table columns and feature groups")

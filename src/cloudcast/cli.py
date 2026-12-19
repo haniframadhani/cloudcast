@@ -22,11 +22,18 @@ from cloudcast.benchmark import run_benchmark
 from cloudcast.compare import ComparisonError, compare_run
 from cloudcast.compare_models import compare_models as build_model_comparison_report
 from cloudcast.data.clean import CleanError, build_table, write_interim
+from cloudcast.data.climate import ClimateError, clean_climate, download_climate
 from cloudcast.data.download import (
     DownloadError,
     data_source_warning,
     plan_download,
     run,
+)
+from cloudcast.data.nwp import (
+    NwpError,
+    clean_nwp,
+    download_nwp,
+    plan_nwp_download,
 )
 from cloudcast.data.quality import build_site_report
 from cloudcast.evaluate import evaluate_site, write_evaluate_report
@@ -57,6 +64,10 @@ from cloudcast.utils.config import (
     read_model_name,
 )
 from cloudcast.utils.device import DeviceError, get_device
+from cloudcast.validate_observations import (
+    ObservationValidationError,
+    validate_observations,
+)
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -239,6 +250,169 @@ def quality(
     )
 
 
+@app.command("download-climate")
+def download_climate_command(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+    source: Annotated[
+        list[str] | None,
+        typer.Option("--source", help="Climate source name to download; repeat for several."),
+    ] = None,
+) -> None:
+    """Download raw climate-index files (ENSO/ONI, MJO); never overwrites raw data."""
+    root = project_root()
+    try:
+        written = download_climate(site, root, sources=tuple(source) if source else None)
+    except (ConfigError, ClimateError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    if written:
+        typer.echo(f"wrote {len(written)} file(s)")
+        for path in written:
+            typer.echo(f"  {path}")
+    else:
+        typer.echo("nothing new: every raw climate file already exists (raw data is immutable)")
+
+
+@app.command("build-climate")
+def build_climate_command(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+) -> None:
+    """Parse raw climate-index files into the causal interim parquet."""
+    root = project_root()
+    try:
+        records, report, path = clean_climate(site, root)
+    except (ConfigError, ClimateError, FileNotFoundError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"wrote {path}")
+    typer.echo(
+        f"{report['rows']} rows, sources {report['sources']}, "
+        f"valid {report['valid_start']} .. {report['valid_end']}, "
+        f"available {report['available_start']} .. {report['available_end']}"
+    )
+    typer.echo(f"features: {', '.join(report['feature_names'])}")
+
+
+@app.command("download-nwp")
+def download_nwp_command(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+    start_date: Annotated[
+        date | None, typer.Option("--start-date", help="Override start date (YYYY-MM-DD).")
+    ] = None,
+    end_date: Annotated[
+        date | None, typer.Option("--end-date", help="Override end date (YYYY-MM-DD).")
+    ] = None,
+    chunk_days: Annotated[
+        int | None, typer.Option("--chunk-days", help="Request size in days (0 = one request).")
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Print the request plan; make no requests.")
+    ] = False,
+) -> None:
+    """Download Open-Meteo Previous Runs NWP chunks (raw data is immutable)."""
+    root = project_root()
+    try:
+        plan = plan_nwp_download(
+            site,
+            root,
+            start_date=start_date,
+            end_date=end_date,
+            chunk_days=chunk_days,
+        )
+    except (ConfigError, DownloadError, NwpError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    site_cfg = plan.site
+    typer.echo(
+        f"site={site_cfg.site_id}  model={plan.config.model}  leads={list(plan.config.lead_days)}"
+    )
+    typer.echo(
+        f"dates={plan.start_date}..{plan.end_date}  requests={len(plan.requests)}  "
+        f"variables={list(plan.config.variables)}"
+    )
+    typer.echo(f"output dir: {plan.raw_dir}")
+    if dry_run:
+        typer.echo("dry run: no requests made")
+        return
+    try:
+        written = download_nwp(
+            site,
+            root,
+            start_date=start_date,
+            end_date=end_date,
+            chunk_days=chunk_days,
+        )
+    except (ConfigError, DownloadError, NwpError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    if written:
+        typer.echo(f"wrote {len(written)} file(s)")
+    else:
+        typer.echo("nothing new: every raw NWP file already exists (raw data is immutable)")
+
+
+@app.command("clean-nwp")
+def clean_nwp_command(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+) -> None:
+    """Combine raw Previous Runs NWP chunks into the interim hourly parquet."""
+    root = project_root()
+    try:
+        table, report, path = clean_nwp(site, root)
+    except (ConfigError, NwpError, FileNotFoundError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"wrote {path}")
+    typer.echo(
+        f"{report['rows']} rows, {report['columns']} columns, "
+        f"{report['missing_hours']} missing hours, "
+        f"{len(report['missing_fields'])} missing fields, "
+        f"{report['start_utc']} .. {report['end_utc']}"
+    )
+
+
+@app.command("validate-observations")
+def validate_observations_command(
+    site: Annotated[str, typer.Option("--site", help="Site id.")],
+    run_id: Annotated[
+        str, typer.Option("--run", help="Run id under experiments/<site_id>/ to validate.")
+    ],
+    source: Annotated[
+        str | None,
+        typer.Option("--source", help="Observation source name (default: default_source)."),
+    ] = None,
+    target: Annotated[
+        str, typer.Option("--target", help="Prediction target column to validate.")
+    ] = "cloud_cover",
+) -> None:
+    """Validate a run's forecasts against station/satellite cloud observations (human-run)."""
+    root = project_root()
+    try:
+        payload = validate_observations(
+            site,
+            run_id,
+            root,
+            source=source,
+            target=target,
+        )
+    except (ConfigError, ObservationValidationError, FileNotFoundError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    run_dir = root / "experiments" / site / run_id
+    report_source = payload["source"]
+    typer.echo(f"wrote {run_dir / f'observation_validation_{report_source}.json'}")
+    typer.echo(f"wrote {run_dir / f'observation_validation_{report_source}.md'}")
+    for split_name, block in payload["splits"].items():
+        model_mae = block["model"]["mae"]
+        reanalysis_mae = block["reanalysis"]["mae"]
+        model_text = f"{model_mae:.3f}" if model_mae is not None else "n/a"
+        reanalysis_text = f"{reanalysis_mae:.3f}" if reanalysis_mae is not None else "n/a"
+        typer.echo(
+            f"{split_name}: model MAE vs observations {model_text}, "
+            f"reanalysis MAE vs observations {reanalysis_text} (n={block['matched_rows']})"
+        )
+
+
 @app.command()
 def features(
     site: Annotated[str, typer.Option("--site", help="Site id, e.g. the site config stem.")],
@@ -247,7 +421,7 @@ def features(
     root = project_root()
     try:
         frame, report, path = build_site_features(site, root)
-    except (ConfigError, FeaturesError, FileNotFoundError) as exc:
+    except (ConfigError, ClimateError, FeaturesError, FileNotFoundError, NwpError) as exc:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from exc
     typer.echo(f"wrote {path}")
@@ -297,7 +471,9 @@ def train(
             metrics = run_training(site, config, root, device=device)
     except (
         ConfigError,
+        ClimateError,
         FeaturesError,
+        NwpError,
         FileNotFoundError,
         DeviceError,
         MissingDependencyError,
@@ -353,7 +529,14 @@ def ablate(
     selected = tuple(part.strip() for part in (groups or "").split(",") if part.strip()) or None
     try:
         payload = run_ablations(site, config, root, groups=selected)
-    except (ConfigError, FeaturesError, FileNotFoundError, MissingDependencyError) as exc:
+    except (
+        ConfigError,
+        ClimateError,
+        FeaturesError,
+        NwpError,
+        FileNotFoundError,
+        MissingDependencyError,
+    ) as exc:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=2) from exc
     typer.echo(f"wrote {payload['run_dir']}")

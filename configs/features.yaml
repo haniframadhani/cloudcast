@@ -25,6 +25,7 @@ feature_groups:
   radiation: true
   calendar: true
   solar: true
+  climate: true
 
 # The purge gap between chronological splits is derived, not configured:
 # max(horizons_h) + max(lags_h) = 192 h (EVALUATION.md §1, AGENTS.md rule 2).
