@@ -16,7 +16,13 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from cloudcast.compare import BASELINE_NAMES, HORIZON_START, ComparisonError
+from cloudcast.compare import (
+    BASELINE_NAMES,
+    HORIZON_START,
+    ComparisonError,
+    baseline_report_matches,
+)
+from cloudcast.evaluate import evaluate_site
 from cloudcast.utils.config import project_root
 
 METRICS = (
@@ -469,6 +475,18 @@ def compare_models(
             f"{baseline_path} not found; run `python -m cloudcast evaluate --site {site_id}` first"
         )
     baseline_report = _load_json(baseline_path)
+    identity = _validate_compatible(runs)
+    if not baseline_report_matches(
+        baseline_report, identity.get("horizons_h"), identity.get("purge_gap_h")
+    ):
+        # The shared baseline report was built for another horizon policy
+        # (e.g. 1-24 h); compute matching baselines in memory for this report.
+        baseline_report = evaluate_site(
+            site_id,
+            base,
+            horizons_h=identity.get("horizons_h"),
+            purge_gap_h=identity.get("purge_gap_h"),
+        )
 
     baseline_tuple: tuple[str, dict[str, Any]] | None = None
     if baseline_run is not None:

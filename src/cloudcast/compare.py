@@ -27,6 +27,33 @@ def _per_horizon_map(rows: list[dict[str, Any]]) -> dict[int, float]:
     return {int(row["horizon_h"]): float(row["mae"]) for row in rows}
 
 
+def baseline_report_matches(
+    baseline_report: dict[str, Any],
+    horizons_h: list[int] | tuple[int, ...] | None,
+    purge_gap_h: int | None = None,
+) -> bool:
+    """Return whether a baseline report matches a run's horizon/split policy.
+
+    Older or synthetic reports without horizon/purge metadata are treated as
+    compatible so existing comparisons keep working.
+    """
+    if horizons_h:
+        report_horizons = baseline_report.get("horizons_h")
+        if report_horizons is not None:
+            try:
+                if [int(h) for h in report_horizons] != [int(h) for h in horizons_h]:
+                    return False
+            except (TypeError, ValueError):
+                return False
+    if purge_gap_h is not None and baseline_report.get("purge_gap_h") is not None:
+        try:
+            if int(baseline_report["purge_gap_h"]) != int(purge_gap_h):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def build_comparison(
     model_metrics: dict[str, Any],
     baseline_report: dict[str, Any],
@@ -136,12 +163,36 @@ def compare_run(site_id: str, run_id: str, root: Path | None = None) -> dict[str
     if not metrics_path.is_file():
         raise ComparisonError(f"{metrics_path} not found; run `python -m cloudcast train` first")
     model_metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    model_horizons_raw = model_metrics.get("horizons_h")
+    model_horizons = (
+        [int(h) for h in model_horizons_raw]
+        if isinstance(model_horizons_raw, (list, tuple)) and model_horizons_raw
+        else None
+    )
+    model_gap_raw = model_metrics.get("purge_gap_h")
+    model_gap = int(model_gap_raw) if model_gap_raw is not None else None
 
     baseline_path = base / "experiments" / site_id / "baselines" / "metrics.json"
     if not baseline_path.is_file():
-        report = evaluate_site(site_id, base)
+        report = evaluate_site(
+            site_id,
+            base,
+            horizons_h=model_horizons,
+            purge_gap_h=model_gap,
+        )
         write_evaluate_report(report, baseline_path.parent)
-    baseline_report = json.loads(baseline_path.read_text(encoding="utf-8"))
+        baseline_report = report
+    else:
+        baseline_report = json.loads(baseline_path.read_text(encoding="utf-8"))
+        if not baseline_report_matches(baseline_report, model_horizons, model_gap):
+            # Compute matching baselines in memory; never overwrite the shared
+            # baseline report with a model-specific horizon/split policy.
+            baseline_report = evaluate_site(
+                site_id,
+                base,
+                horizons_h=model_horizons,
+                purge_gap_h=model_gap,
+            )
 
     payload = build_comparison(model_metrics, baseline_report)
     (run_dir / "comparison.json").write_text(

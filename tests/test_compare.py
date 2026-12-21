@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from cloudcast.compare import build_comparison, compare_run
+from cloudcast.compare import baseline_report_matches, build_comparison, compare_run
 
 
 def _model_metrics() -> dict:
@@ -99,3 +99,89 @@ def test_compare_run_writes_files(tmp_path) -> None:
 def test_compare_run_reports_missing_metrics(tmp_path) -> None:
     with pytest.raises(Exception, match="not found"):
         compare_run("test_site", "missing", tmp_path)
+
+
+def test_baseline_report_matches_metadata() -> None:
+    report = _baseline_report()
+    assert baseline_report_matches(report, [1, 3, 24], 192)  # legacy report: no metadata
+    assert baseline_report_matches({**report, "horizons_h": [1, 3, 24]}, [1, 3, 24], 192)
+    assert not baseline_report_matches({**report, "horizons_h": [1, 3, 24]}, [1, 168])
+    assert not baseline_report_matches({**report, "purge_gap_h": 192}, [1, 3, 24], 336)
+    assert not baseline_report_matches({**report, "horizons_h": "bad"}, [1, 3, 24])
+
+
+def test_compare_run_recomputes_matching_baselines_without_overwriting(
+    tmp_path, monkeypatch
+) -> None:
+    long_metrics = {
+        **_model_metrics(),
+        "horizons_h": [1, 3, 168],
+        "purge_gap_h": 336,
+    }
+    long_metrics["target_metrics"]["cloud_cover"]["test"]["per_horizon"].append(
+        {"horizon_h": 168, "mae": 30.0}
+    )
+    long_metrics["target_metrics"]["cloud_cover"]["val"]["per_horizon"].append(
+        {"horizon_h": 168, "mae": 28.0}
+    )
+    run_dir = tmp_path / "experiments" / "test_site" / "run_1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "metrics.json").write_text(json.dumps(long_metrics), encoding="utf-8")
+    baseline = tmp_path / "experiments" / "test_site" / "baselines"
+    baseline.mkdir(parents=True)
+    stale_report = {**_baseline_report(), "horizons_h": [1, 3, 24], "purge_gap_h": 192}
+    stale_text = json.dumps(stale_report)
+    (baseline / "metrics.json").write_text(stale_text, encoding="utf-8")
+
+    matching = {
+        "horizons_h": [1, 3, 168],
+        "purge_gap_h": 336,
+        "test": {
+            "cloud_cover": {
+                "baselines": {
+                    name: {
+                        "per_horizon": [
+                            {"horizon_h": 1, "mae": 10.0},
+                            {"horizon_h": 3, "mae": 24.0},
+                            {"horizon_h": 168, "mae": 40.0},
+                        ]
+                    }
+                    for name in ("persistence", "climatology", "diurnal_persistence")
+                }
+            }
+        },
+    }
+    calls: list[dict] = []
+
+    def fake_evaluate(site_id, root=None, *, horizons_h=None, purge_gap_h=None):
+        calls.append({"site_id": site_id, "horizons_h": horizons_h, "purge_gap_h": purge_gap_h})
+        return matching
+
+    monkeypatch.setattr("cloudcast.compare.evaluate_site", fake_evaluate)
+    payload = compare_run("test_site", "run_1", tmp_path)
+    assert calls == [{"site_id": "test_site", "horizons_h": [1, 3, 168], "purge_gap_h": 336}]
+    assert any(row["horizon_h"] == 168 for row in payload["rows"])
+    assert (baseline / "metrics.json").read_text(encoding="utf-8") == stale_text
+
+
+def test_compare_run_creates_missing_baseline_with_run_policy(tmp_path, monkeypatch) -> None:
+    run_dir = tmp_path / "experiments" / "test_site" / "run_1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "metrics.json").write_text(json.dumps(_model_metrics()), encoding="utf-8")
+    calls: list[dict] = []
+
+    def fake_evaluate(site_id, root=None, *, horizons_h=None, purge_gap_h=None):
+        calls.append({"horizons_h": horizons_h, "purge_gap_h": purge_gap_h})
+        return {
+            "site_id": "test_site",
+            "source": "era5",
+            "horizons_h": [1, 3, 24],
+            "purge_gap_h": 192,
+            "splits": {},
+            "test": _baseline_report()["test"],
+        }
+
+    monkeypatch.setattr("cloudcast.compare.evaluate_site", fake_evaluate)
+    compare_run("test_site", "run_1", tmp_path)
+    assert calls == [{"horizons_h": [1, 3, 24], "purge_gap_h": None}]
+    assert (tmp_path / "experiments" / "test_site" / "baselines" / "metrics.json").is_file()

@@ -1,6 +1,6 @@
 ---
 name: thin-notebook
-description: Edit notebooks/01_train.ipynb and 02_inference.ipynb as thin runners without executing them.
+description: Edit notebooks as thin runners without executing them (only when a task asks; training/inference currently use CLI/Streamlit).
 compatibility: opencode
 ---
 
@@ -8,9 +8,10 @@ compatibility: opencode
 
 - Read first: AGENTS.md rules 11–12, repository layout in AGENTS.md §3,
   and the existing notebooks themselves.
-- List `notebooks/` first and confirm actual filenames before editing.
-  Target runners: `notebooks/01_train.ipynb` and `notebooks/02_inference.ipynb`.
-  If names differ, report the actual names; do not invent files.
+- List `notebooks/` first and confirm actual filenames before editing. The
+  current repo has EDA notebooks only (`01_sample_eda.ipynb`,
+  `02_full_eda.ipynb`); training/inference use CLI/Streamlit (TASKS.md T8.5).
+  If a task names a notebook, use the actual file; do not invent files.
 - Never execute a notebook, a cell, or any training/inference/evaluation
   code inside one. Edit notebook JSON/source only (AGENTS.md rule 11).
 - Keep notebooks thin runners: no production logic lives only in a

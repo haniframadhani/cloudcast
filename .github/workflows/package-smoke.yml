@@ -1,0 +1,53 @@
+name: Package smoke (needs_run, CPU)
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  package-smoke:
+    name: package smoke (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.11"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      # CPU-only PyTorch (AGENTS.md rule 9): Linux/Windows use the CPU index;
+      # macOS wheels are already CPU-only.
+      - name: Install CPU PyTorch
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            pip install "torch>=2.2"
+          else
+            pip install "torch>=2.2" --index-url https://download.pytorch.org/whl/cpu
+          fi
+      - name: Install project extras
+        shell: bash
+        run: pip install -e ".[dev,ml,dl,inference]"
+      - name: Environment check
+        shell: bash
+        run: python -m cloudcast setup-check
+      # Human/CI-only tests: real ONNX export + runtime, torch-free load, native
+      # LightGBM quantile/classifier inference, and cross-OS package integrity.
+      - name: Run needs_run packaging and inference tests
+        shell: bash
+        run: >
+          pytest -m needs_run
+          tests/test_packaging.py
+          tests/test_inference.py
+          tests/test_sequence_bundle.py
+          tests/test_sequence_models.py
+          tests/test_models_gbm.py
+      - name: Default test suite (model tests excluded)
+        shell: bash
+        run: pytest

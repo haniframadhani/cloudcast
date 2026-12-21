@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from cloudcast.evaluate import evaluate_site, write_evaluate_report
 from cloudcast.utils.config import load_data
@@ -44,3 +45,29 @@ def test_evaluate_site_reports_missing_interim(repo, tmp_path):
         evaluate_site("no_such_site", repo)
     except Exception as exc:
         assert isinstance(exc, (FileNotFoundError, ValueError))
+
+
+def test_evaluate_site_long_horizons_use_derived_purge_and_skip_diurnal(repo):
+    _make_interim(repo)
+    report = evaluate_site("test_site", repo, horizons_h=(1, 24, 168))
+    assert report["horizons_h"] == [1, 24, 168]
+    assert report["purge_gap_h"] == 336
+    block = report["test"]["cloud_cover"]["baselines"]
+    assert [row["horizon_h"] for row in block["persistence"]["per_horizon"]] == [1, 24, 168]
+    assert [row["horizon_h"] for row in block["climatology"]["per_horizon"]] == [1, 24, 168]
+    assert [row["horizon_h"] for row in block["diurnal_persistence"]["per_horizon"]] == [1, 24]
+    assert set(block["diurnal_persistence"]) == {"per_horizon", "slices"}
+
+    default = evaluate_site("test_site", repo)
+    assert default["purge_gap_h"] == 192
+    assert default["horizons_h"] == [1, 2, 24]
+
+
+def test_evaluate_site_rejects_invalid_horizons(repo):
+    _make_interim(repo)
+    with pytest.raises(ValueError, match="horizons_h"):
+        evaluate_site("test_site", repo, horizons_h=())
+    with pytest.raises(ValueError, match="horizons_h"):
+        evaluate_site("test_site", repo, horizons_h=(0, 1))
+    with pytest.raises(ValueError, match="purge_gap_h"):
+        evaluate_site("test_site", repo, purge_gap_h=-1)

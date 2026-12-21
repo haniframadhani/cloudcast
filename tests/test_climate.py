@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -318,3 +319,55 @@ def test_climate_columns_wire_into_issue_and_sequence_builders() -> None:
     assert {"oni_anom", "mjo_rmm1"} <= set(channels.columns)
     assert channel_groups["oni_anom"] == "climate"
     assert channel_groups["mjo_rmm1"] == "climate"
+
+
+def test_download_climate_refresh_writes_immutable_snapshots_and_dedupes(repo: Path) -> None:
+    _write_climate_config(repo)
+    raw_dir = _put_raw_climate(repo)
+    original_oni = (raw_dir / "oni.raw.txt").read_text(encoding="utf-8")
+    changed = ONI_TEXT.replace("27.10 1.80", "27.50 2.20")
+    changed_again = changed.replace("27.50 2.20", "27.90 2.60")
+
+    def fetcher_for(oni_text: str):
+        return lambda url: oni_text if url.endswith("oni.txt") else MJO_TEXT
+
+    written = download_climate(
+        "test_site",
+        repo,
+        fetcher=fetcher_for(changed),
+        refresh=True,
+        now=datetime(2026, 12, 21, tzinfo=UTC),
+    )
+    assert len(written) == 1
+    assert (raw_dir / "oni.raw.txt").read_text(encoding="utf-8") == original_oni
+    snapshot = written[0]
+    assert snapshot != raw_dir / "oni.raw.txt"
+    assert snapshot.name.startswith("oni.raw.") and snapshot.suffix == ".txt"
+    assert snapshot.read_text(encoding="utf-8") == changed
+
+    # Unchanged remote content writes no snapshot.
+    assert (
+        download_climate(
+            "test_site",
+            repo,
+            fetcher=fetcher_for(changed),
+            refresh=True,
+            now=datetime(2026, 12, 22, tzinfo=UTC),
+        )
+        == []
+    )
+
+    second = download_climate(
+        "test_site",
+        repo,
+        fetcher=fetcher_for(changed_again),
+        refresh=True,
+        now=datetime(2026, 12, 23, tzinfo=UTC),
+    )
+    assert len(second) == 1
+    assert second[0] != snapshot
+
+    records, report, _ = clean_climate("test_site", repo)
+    assert report["rows"] == 6  # deduplicated by (source, valid_time), keep last
+    oni = records[records["source"] == "oni"].set_index("valid_time")
+    assert oni.loc[pd.Timestamp("2023-01-01", tz="UTC"), "enso_oni"] == pytest.approx(27.90)

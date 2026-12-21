@@ -1,9 +1,7 @@
 """Command line interface: ``python -m cloudcast <command>``.
 
-Only ``setup-check`` is implemented in this scaffold (Phase 0). Every model
-command is registered with its final option names but stops with exit code 2
-until its pipeline stage is built; agents never run the model commands
-(AGENTS.md rule 11).
+Model commands (train/evaluate/export/predict/promote/list-models) are for the
+human to run (AGENTS.md rule 11); agents write code, configs and tests only.
 """
 
 from __future__ import annotations
@@ -38,11 +36,14 @@ from cloudcast.data.nwp import (
 from cloudcast.data.quality import build_site_report
 from cloudcast.evaluate import evaluate_site, write_evaluate_report
 from cloudcast.features.build import FeaturesError, build_site_features
+from cloudcast.inference import InferenceError, run_prediction
 from cloudcast.models.checkpoint import CheckpointError
 from cloudcast.models.dependencies import MissingDependencyError
 from cloudcast.models.sequence import SequenceError
 from cloudcast.models.sequence_bundle import BundleError
 from cloudcast.models.sequence_params import SEQUENCE_MODELS
+from cloudcast.packaging import PackagingError, export_run, promote_version
+from cloudcast.packaging import list_models as list_model_versions
 from cloudcast.train import run_ablations, run_training
 from cloudcast.train_sequence import run_sequence_training
 from cloudcast.utils.bootstrap import (
@@ -752,16 +753,49 @@ def export(
     run_id: Annotated[str, typer.Option("--run", help="Run id under experiments/<site_id>/.")],
 ) -> None:
     """Export a run to models/<site_id>/<version>/ (human-run)."""
-    _pending("export", "T8.1b")
+    root = project_root()
+    try:
+        payload = export_run(site, run_id, root)
+    except (ConfigError, FileNotFoundError, PackagingError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"wrote {payload['path']}")
+    typer.echo(f"kind: {payload['manifest'].get('kind')}; files: {len(payload['files'])}")
+    if payload.get("sequence_onnx"):
+        typer.echo(f"onnx: {payload['sequence_onnx']}")
 
 
 @app.command()
 def promote(
     site: Annotated[str, typer.Option("--site", help="Site id.")],
     version: Annotated[str, typer.Option("--version", help="Version under models/<site_id>/.")],
+    force: Annotated[
+        bool, typer.Option("--force", help="Promote even if validation MAE does not improve.")
+    ] = False,
 ) -> None:
     """Point models/<site_id>/latest.json at a version (human-run)."""
-    _pending("promote", "T8.1f")
+    root = project_root()
+    try:
+        payload = promote_version(site, version, root, force=force)
+    except (ConfigError, FileNotFoundError, PackagingError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    if not payload.get("changed"):
+        typer.echo(
+            f"{version} is already active for site {site} ({payload.get('reason', 'unchanged')})"
+        )
+        return
+    typer.echo(
+        f"promoted {payload['version']} for site {payload['site_id']} "
+        f"(validation {payload.get('validation_target')} MAE "
+        f"{payload.get('validation_mae')})"
+    )
+    if payload.get("previous_version"):
+        typer.echo(
+            f"previous: {payload['previous_version']} "
+            f"(MAE {payload.get('previous_validation_mae')})"
+        )
+    typer.echo(f"wrote {root / 'models' / site / 'latest.json'}")
 
 
 @app.command("list-models")
@@ -769,18 +803,90 @@ def list_models(
     site: Annotated[str, typer.Option("--site", help="Site id.")],
 ) -> None:
     """List exported versions and their metrics for one site."""
-    _pending("list-models", "T8.1f")
+    root = project_root()
+    try:
+        load_site(site, root)
+        rows = list_model_versions(site, root)
+    except (ConfigError, FileNotFoundError, PackagingError, ValueError) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    if not rows:
+        typer.echo(f"no exported models for site {site}; run `train` and `export` first")
+        return
+    typer.echo("version\tactive\tkind\tmodel\ttarget\tmae\terror")
+    for row in rows:
+        mae = row.get("validation_mae")
+        mae_text = f"{float(mae):.4f}" if mae is not None else "-"
+        typer.echo(
+            "\t".join(
+                [
+                    str(row.get("version") or ""),
+                    "yes" if row.get("active") else "no",
+                    str(row.get("kind") or "-"),
+                    str(row.get("model") or "-"),
+                    str(row.get("validation_target") or "-"),
+                    mae_text,
+                    str(row.get("error") or ""),
+                ]
+            )
+        )
 
 
 @app.command()
 def predict(
     site: Annotated[str, typer.Option("--site", help="Site id.")],
     model: Annotated[
-        Path | None, typer.Option("--model", help="Bundle path; default is the active version.")
+        str | None,
+        typer.Option(
+            "--model",
+            help="Bundle path or version id; default is the active version in latest.json.",
+        ),
+    ] = None,
+    refresh: Annotated[
+        bool,
+        typer.Option("--refresh", help="Download missing raw data and rebuild the interim table."),
+    ] = False,
+    issue_time: Annotated[
+        str | None,
+        typer.Option(
+            "--issue-time",
+            help="Forecast issue time (ISO-8601 UTC); default is the latest valid interim row.",
+        ),
+    ] = None,
+    out_dir: Annotated[
+        Path | None,
+        typer.Option("--out-dir", help="Directory for forecast.csv/json/md."),
     ] = None,
 ) -> None:
     """Forecast from a saved bundle; never trains (human-run)."""
-    _pending("predict", "T8.1")
+    root = project_root()
+    try:
+        payload = run_prediction(
+            site,
+            model=model,
+            root=root,
+            refresh=refresh,
+            issue_time=issue_time,
+            out_dir=out_dir,
+        )
+    except (
+        ConfigError,
+        FileNotFoundError,
+        PackagingError,
+        InferenceError,
+        MissingDependencyError,
+        ValueError,
+    ) as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=2) from exc
+    for warning in payload.get("warnings") or []:
+        typer.secho(f"warning: {warning}", fg=typer.colors.YELLOW, err=True)
+    typer.echo(
+        f"forecast site {payload['site_id']} version {payload['version']} "
+        f"at {payload['issue_time']}: {len(payload['frame'])} rows"
+    )
+    for file_path in (payload.get("files") or {}).values():
+        typer.echo(f"wrote {file_path}")
 
 
 if __name__ == "__main__":  # pragma: no cover

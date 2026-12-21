@@ -76,6 +76,16 @@ def test_unique_run_id_adds_suffix(tmp_path) -> None:
     assert second == f"{first}_2"
 
 
+def test_load_context_applies_horizon_override(repo) -> None:
+    _make_long_interim(repo)
+    _write_model_config(repo, horizons_h="1..48")
+    ctx = load_context("test_site", "configs/ridge_baseline.yaml", repo)
+    assert ctx.horizons == tuple(range(1, 49))
+    assert ctx.features.purge_gap_h == 48 + 168
+    assert ctx.split.val.min() - ctx.split.train.max() >= pd.Timedelta(hours=216)
+    assert ctx.split.test.min() - ctx.split.val.max() >= pd.Timedelta(hours=216)
+
+
 def test_load_context_builds_causal_split(repo) -> None:
     _make_long_interim(repo)
     _write_model_config(repo)

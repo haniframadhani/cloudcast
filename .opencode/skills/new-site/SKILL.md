@@ -24,8 +24,28 @@ compatibility: opencode
   `models/<site_id>/<version>/`, `models/<site_id>/latest.json`.
 - Agent writes config/code/tests only. Hand the human exact commands, in
   order, with `--site <site_id>`: download, train (`--config`, `--device`),
-  evaluate, export, then promote only after results beat baselines.
-- `predict` loads the active bundle for that site only, verifies site and
-  SHA-256 on load, and never trains or fine-tunes (AGENTS.md rule 10).
+  evaluate, export, promote after results beat baselines, and predict.
+  ```sh
+  python -m cloudcast download --site <site_id>
+  python -m cloudcast clean    --site <site_id>
+  python -m cloudcast train    --site <site_id> --config <config.yaml> --device auto
+  python -m cloudcast evaluate --site <site_id> --run <run_id>
+  python -m cloudcast export   --site <site_id> --run <run_id>
+  python -m cloudcast promote  --site <site_id> --version <run_id>
+  python -m cloudcast list-models --site <site_id>
+  python -m cloudcast predict  --site <site_id>
+  ```
+  `export` writes `models/<site_id>/<run_id>/` (`bundle.json`, `model_card.md`,
+  `config.yaml`, `metrics.json`, per-target/horizon native sub-bundles or
+  `sequence/` with ONNX). `promote` activates a version in `latest.json` only if
+  its primary validation MAE beats the active version (or `--force`).
+  `predict` loads the active bundle (or `--model <version|path>`) and verifies
+  site id/coordinates plus SHA-256; it never trains or fine-tunes (AGENTS.md
+  rule 10). `--refresh` downloads missing data and rebuilds the interim table;
+  output defaults to `forecasts/<site_id>/<version>/forecast.{csv,json,md}`.
 - Retrain with the same code and no site-specific edits (`PLANNING.md` §6b).
+  T8.1j (manual-only vs scheduled retraining/drift alert) is still an open
+  `(H)` decision: do not add scheduling without the human.
+- Never copy weights between sites; keep `models/<site_id>/` per site and share
+  weights via Git LFS/release assets, not normal git (weights are ignored).
 - Update `TASKS.md` (T0.6, T8.1e) with site id, config path and handoff.

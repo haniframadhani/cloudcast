@@ -1,0 +1,19 @@
+{
+  "skills": {
+    "developing-with-streamlit": {
+      "commit": "c69a265613f17cdd69d42e6f67b704214178fae5",
+      "computedHash": "f3a8a72566b27db4972db92d23cb59a944c10c9c5769f6bfb35d295472cdf397",
+      "skillPath": "developing-with-streamlit/SKILL.md",
+      "source": "streamlit/agent-skills",
+      "sourceType": "github"
+    },
+    "readme-write": {
+      "commit": "ec4cc1d5d5681b74171bd184ebdbf093b0800c85",
+      "computedHash": "6cf9029456495056f2661f1f0d3e4c9b79d1168ac43381add4e04ab96c5dbf97",
+      "skillPath": "SKILL.md",
+      "source": "KieranGao/general-readme-skill",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

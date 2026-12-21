@@ -110,6 +110,8 @@ def load_context(
     features = load_features(base)
     train = load_train(base)
     model = load_model_config(model_config_path, base)
+    if model.horizons_h is not None:
+        features = replace(features, horizons_h=model.horizons_h)
     if model.multi_horizon != "per_horizon":
         raise ValueError(
             "multi_horizon: long is not implemented for training yet; use "

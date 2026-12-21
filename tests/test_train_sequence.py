@@ -109,6 +109,16 @@ def test_load_sequence_context_uses_causal_split_and_merges_groups(repo: Path) -
     assert overridden.model.seed == 11
 
 
+def test_load_sequence_context_applies_horizon_override(repo: Path) -> None:
+    _make_long_interim(repo)
+    config = _write_sequence_config(repo, horizons_h="1..48")
+    ctx = load_sequence_context("test_site", config, repo)
+    assert ctx.horizons == tuple(range(1, 49))
+    assert ctx.features.purge_gap_h == 48 + 168
+    assert ctx.split.val.min() - ctx.split.train.max() >= pd.Timedelta(hours=216)
+    assert ctx.split.test.min() - ctx.split.val.max() >= pd.Timedelta(hours=216)
+
+
 def test_load_sequence_context_reports_missing_site(repo: Path) -> None:
     config = _write_sequence_config(repo)
     with pytest.raises(ValueError, match="site config not found"):

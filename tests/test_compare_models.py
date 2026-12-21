@@ -325,3 +325,44 @@ def test_compare_models_error_cases(tmp_path: Path) -> None:
     (baseline_dir / "metrics.json").unlink()
     with pytest.raises(ComparisonError, match="baselines/metrics.json"):
         compare_models("test_site", run_ids=["gru_0"], root=tmp_path)
+
+
+def test_compare_models_recomputes_matching_baseline_in_memory(tmp_path: Path, monkeypatch) -> None:
+    baseline_dir = tmp_path / "experiments" / "test_site" / "baselines"
+    baseline_dir.mkdir(parents=True)
+    stale = _baseline_report()
+    stale_text = json.dumps(stale)
+    (baseline_dir / "metrics.json").write_text(stale_text, encoding="utf-8")
+
+    long_horizons = [1, 3, 168]
+    long_metrics = _metrics(run_id="gru_0")
+    long_metrics["horizons_h"] = long_horizons
+    long_metrics["purge_gap_h"] = 336
+    for split_name, offset in (("val", 4.0), ("test", 5.0)):
+        long_metrics["target_metrics"]["cloud_cover"][split_name]["per_horizon"] = [
+            {"horizon_h": h, "mae": offset + i, "rmse": offset + i + 2, "bias": 0.5, "n": 100}
+            for i, h in enumerate(long_horizons)
+        ]
+    _write_run(tmp_path, "gru_0", long_metrics)
+
+    matching = _baseline_report()
+    matching["horizons_h"] = long_horizons
+    matching["purge_gap_h"] = 336
+    for split_name in ("val", "test"):
+        for block in matching[split_name]["cloud_cover"]["baselines"].values():
+            block["per_horizon"] = [
+                {"horizon_h": 1, "mae": 20.0},
+                {"horizon_h": 3, "mae": 30.0},
+                {"horizon_h": 168, "mae": 40.0},
+            ]
+    calls: list[dict] = []
+
+    def fake_evaluate(site_id, root=None, *, horizons_h=None, purge_gap_h=None):
+        calls.append({"horizons_h": horizons_h, "purge_gap_h": purge_gap_h})
+        return matching
+
+    monkeypatch.setattr("cloudcast.compare_models.evaluate_site", fake_evaluate)
+    payload = compare_models("test_site", root=tmp_path)
+    assert calls == [{"horizons_h": long_horizons, "purge_gap_h": 336}]
+    assert payload["compatibility"]["horizons_h"] == long_horizons
+    assert (baseline_dir / "metrics.json").read_text(encoding="utf-8") == stale_text

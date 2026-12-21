@@ -116,6 +116,8 @@ def load_sequence_context(
     features = load_features(base)
     train = load_train(base)
     model = load_deep_model_config(model_config_path, base)
+    if model.horizons_h is not None:
+        features = replace(features, horizons_h=model.horizons_h)
     if seed is not None:
         model = replace(model, seed=int(seed))
     table, source = load_interim(site_id, base)

@@ -30,6 +30,7 @@ Start small (2-day sample CSV), scale to all available history.
 12. **Ask the human** when a decision is marked `DECISION` in `PLANNING.md` and not yet resolved, or when a change would alter the target, split, or metrics.
 13. **Machine facts are local, not project facts.** Hardware, OS, GPU/ROCm version, resolved device and installed packages describe one machine, not the project. Record them only in the git-ignored `LOCAL_ENVIRONMENT.md` (create it if missing; never commit it). Never put them in `README.md`, other docs, `configs/`, `src/`, or tests, and never let a default or a test depend on them. Read `LOCAL_ENVIRONMENT.md` only as a hint for the current machine and confirm with `python -m cloudcast setup-check`; never assume it applies to another machine. If a CI runner or a new machine differs, that is expected — record its facts in its own `LOCAL_ENVIRONMENT.md`.
 14. **Fetch the data if it does not exist.** Downloaded data is git-ignored so the repo stays slim for sharing, so a fresh checkout has no training data. Before any task that reads real data, check `data/<site_id>/raw/api/`; if it is missing or empty, run `python -m cloudcast download --site <site_id>` (one-off install: `pip install -e ".[download]"`). The downloader skips files that already exist and never overwrites raw data (rule 6). Agents may download data (rule 11 does not cover downloads); if the API is unreachable, stop and tell the human instead of faking data.
+15. **Agents never commit; the human commits.** Do not run `git commit`, `git commit --amend`, `git tag`, `git push`, or any history rewrite (`rebase`, `reset --hard`, `filter-branch`). Leave the working tree with your changes and hand the human a short summary plus a suggested commit message. The human reviews the diff and owns every commit, tag and push.
 
 ## 3. Repository layout (target)
 ```
@@ -123,7 +124,7 @@ ruff check . && ruff format --check .
 - `leakage-check` — before adding/changing features, splits or targets.
 - `new-site` — add a location: site config, download, human-run training.
 - `run-handoff` — finish training/evaluation/inference tasks; read result files only.
-- `thin-notebook` — edit training/inference notebooks as thin runners, never execute.
+- `thin-notebook` — if a notebook task is ever requested, edit notebook JSON as a thin runner; never execute. Current training/inference tasks use CLI/Streamlit instead.
 - Use Context7 MCP (`opencode.json`) for library documentation.
 
 <!-- context7 -->

@@ -9,6 +9,7 @@ import pytest
 from cloudcast.utils.config import (
     ConfigError,
     load_data,
+    load_deep_model_config,
     load_features,
     load_model_config,
     load_site,
@@ -243,3 +244,63 @@ def test_load_train_rejects_invalid_values(repo: Path, override: dict, message: 
     write_yaml(repo / "configs" / "train.yaml", data)
     with pytest.raises(ConfigError, match=message):
         load_train(repo)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1..168", tuple(range(1, 169))),
+        ("1-3", (1, 2, 3)),
+        ("1:3", (1, 2, 3)),
+        ("1, 6, 24", (1, 6, 24)),
+        ([1, 3, 24], (1, 3, 24)),
+    ],
+)
+def test_load_model_config_parses_horizon_override(repo: Path, value, expected) -> None:
+    write_yaml(
+        repo / "configs" / "ridge_horizons.yaml",
+        {"model": "ridge", "targets": ["cloud_cover"], "horizons_h": value},
+    )
+    config = load_model_config("configs/ridge_horizons.yaml", repo)
+    assert config.horizons_h == expected
+
+
+def test_load_model_config_defaults_horizon_override_to_none(repo: Path) -> None:
+    write_yaml(
+        repo / "configs" / "ridge_horizons.yaml",
+        {"model": "ridge", "targets": ["cloud_cover"]},
+    )
+    assert load_model_config("configs/ridge_horizons.yaml", repo).horizons_h is None
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (0, "must be a non-empty list"),
+        ("bogus", "must be a list of hours"),
+        ("168..1", "range start"),
+        ("0..5", "must be >= 1"),
+        ([1, 1, 2], "duplicate horizons"),
+        ([0, 1], "must be"),
+    ],
+)
+def test_load_model_config_rejects_bad_horizon_override(repo: Path, value, message: str) -> None:
+    write_yaml(
+        repo / "configs" / "ridge_horizons.yaml",
+        {"model": "ridge", "targets": ["cloud_cover"], "horizons_h": value},
+    )
+    with pytest.raises(ConfigError, match=message):
+        load_model_config("configs/ridge_horizons.yaml", repo)
+
+
+def test_tcn_7day_config_extends_purge_gap_to_336_hours() -> None:
+    from dataclasses import replace
+
+    model = load_deep_model_config(Path("configs/tcn_7day.yaml"), project_root())
+    assert model.model == "tcn"
+    assert model.name == "tcn_7day"
+    assert model.horizons_h is not None
+    assert len(model.horizons_h) == 168
+    assert model.horizons_h[0] == 1 and model.horizons_h[-1] == 168
+    features = replace(load_features(project_root()), horizons_h=model.horizons_h)
+    assert features.purge_gap_h == 336

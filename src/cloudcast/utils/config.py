@@ -7,6 +7,7 @@ Dates are calendar dates as written in the site config.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -363,6 +364,43 @@ def _as_positive_ints(value: Any, key: str, path: Path) -> tuple[int, ...]:
     return items
 
 
+def _as_horizons(value: Any, key: str, path: Path) -> tuple[int, ...] | None:
+    """Parse an optional per-model horizon override.
+
+    Accepts a non-empty list of positive integers or strings such as
+    ``"1..168"``, ``"1-168"`` and ``"1, 6, 24"``. ``None``/empty means use the
+    global ``configs/features.yaml`` horizons.
+    """
+    if value in (None, ""):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        range_match = re.fullmatch(r"(\d+)\s*(?:\.\.|-|:)\s*(\d+)", text)
+        if range_match:
+            start, end = int(range_match.group(1)), int(range_match.group(2))
+            if start < 1 or end < 1:
+                raise ConfigError(f"{path}: {key} must be >= 1 hour, got {value!r}")
+            if start > end:
+                raise ConfigError(f"{path}: {key} range start {start} is after end {end}")
+            return tuple(range(start, end + 1))
+        if "," in text:
+            items_raw: Any = [part.strip() for part in text.split(",") if part.strip()]
+        else:
+            raise ConfigError(
+                f"{path}: {key} must be a list of hours or a range like '1..168', got {value!r}"
+            )
+    elif isinstance(value, (list, tuple)):
+        items_raw = value
+    else:
+        raise ConfigError(
+            f"{path}: {key} must be a non-empty list of positive integers or a range, got {value!r}"
+        )
+    items = _as_positive_ints(items_raw, key, path)
+    if len(set(items)) != len(items):
+        raise ConfigError(f"{path}: {key} must not contain duplicate horizons, got {items}")
+    return items
+
+
 def _as_non_negative_ints(value: Any, key: str, path: Path) -> tuple[int, ...]:
     if value in (None, ""):
         return ()
@@ -533,6 +571,7 @@ class ModelConfig:
     quantiles: tuple[float, ...] = ()
     calibration: str = "none"
     use_nwp: bool = False
+    horizons_h: tuple[int, ...] | None = None
 
     @property
     def experiment_name(self) -> str:
@@ -664,6 +703,7 @@ def load_model_config(path: Path, root: Path | None = None) -> ModelConfig:
     if calibrate_bias and task != "regression":
         raise ConfigError(f"{path}: calibrate_bias is only supported for task: regression")
     use_nwp = _as_bool(raw.get("use_nwp", False), "use_nwp", path)
+    horizons_h = _as_horizons(raw.get("horizons_h"), "horizons_h", path)
 
     return ModelConfig(
         model=model,
@@ -685,6 +725,7 @@ def load_model_config(path: Path, root: Path | None = None) -> ModelConfig:
         quantiles=quantiles,
         calibration=calibration,
         use_nwp=use_nwp,
+        horizons_h=horizons_h,
     )
 
 
@@ -725,6 +766,7 @@ class DeepModelConfig:
     auxiliary_targets: tuple[str, ...] = ()
     target_ranges: dict[str, tuple[float, float]] = field(default_factory=dict)
     target_weights: dict[str, float] = field(default_factory=dict)
+    horizons_h: tuple[int, ...] | None = None
 
     @property
     def experiment_name(self) -> str:
@@ -1230,6 +1272,7 @@ def load_deep_model_config(path: Path, root: Path | None = None) -> DeepModelCon
     seed = None if seed_value is None else _as_int(seed_value, "seed", path)
     if seed is not None and not 0 <= seed < 2**32:
         raise ConfigError(f"{path}: seed must be in [0, 2**32), got {seed}")
+    horizons_h = _as_horizons(raw.get("horizons_h"), "horizons_h", path)
 
     return DeepModelConfig(
         model=model,
@@ -1259,4 +1302,5 @@ def load_deep_model_config(path: Path, root: Path | None = None) -> DeepModelCon
         auxiliary_targets=auxiliary_targets,
         target_ranges=target_ranges,
         target_weights=target_weights,
+        horizons_h=horizons_h,
     )

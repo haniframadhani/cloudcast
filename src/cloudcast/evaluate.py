@@ -10,6 +10,7 @@ Human-run; the agent only implements it (AGENTS.md rule 11).
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -40,13 +41,30 @@ def _predictions(
     raise ValueError(f"unknown baseline {baseline!r}")
 
 
-def evaluate_site(site_id: str, root: Path | None = None) -> dict:
-    """Build split + baselines for one site and return the report dict."""
+def evaluate_site(
+    site_id: str,
+    root: Path | None = None,
+    *,
+    horizons_h: tuple[int, ...] | list[int] | None = None,
+    purge_gap_h: int | None = None,
+) -> dict:
+    """Build split + baselines for one site and return the report dict.
+
+    ``horizons_h`` / ``purge_gap_h`` optionally evaluate with another run's
+    horizon policy (e.g. a 1-168 h model whose derived split gap is 336 h).
+    ``diurnal_persistence`` is only defined for horizons <= 24 h and is
+    therefore reported for that subset only when longer horizons are present.
+    """
     base = Path(root) if root is not None else project_root()
     site = load_site(site_id, base)
     data = load_data(base)
     train_cfg = load_train(base)
     features = load_features(base)
+    if horizons_h is not None:
+        parsed = tuple(int(h) for h in horizons_h)
+        if not parsed or min(parsed) < 1:
+            raise ValueError("evaluate_site horizons_h must be a non-empty list of positive ints")
+        features = replace(features, horizons_h=parsed)
 
     parquet = base / data.interim_dir.format(site_id=site.site_id) / f"{data.source}_hourly.parquet"
     if not parquet.is_file():
@@ -58,19 +76,19 @@ def evaluate_site(site_id: str, root: Path | None = None) -> dict:
     targets = [t for t in features.targets if t in table.columns]
 
     index = table.index
-    purge_gap_h = (
-        max(features.horizons_h) + max(features.lags_h)
-        if features.lags_h
-        else max(features.horizons_h)
-    )
+    derived_gap = features.purge_gap_h
+    purge_gap_h = int(purge_gap_h) if purge_gap_h is not None else derived_gap
+    if purge_gap_h < 0:
+        raise ValueError("evaluate_site purge_gap_h must be >= 0")
     split = chronological_split(index, train_cfg.val_years, train_cfg.test_years, purge_gap_h)
     want = {"val": split.val, "test": split.test}
+    horizons = list(features.horizons_h)
 
     report = {
         "site_id": site_id,
         "source": data.source,
         "purge_gap_h": purge_gap_h,
-        "horizons_h": list(features.horizons_h),
+        "horizons_h": horizons,
         "baselines": sorted(BASELINES),
         "splits": split.boundaries(),
     }
@@ -81,8 +99,15 @@ def evaluate_site(site_id: str, root: Path | None = None) -> dict:
             block: dict = {"per_horizon": {}, "slices": {}}
             overall: dict = {}
             for baseline in BASELINES:
+                base_horizons = (
+                    [h for h in horizons if h <= 24]
+                    if baseline == "diurnal_persistence"
+                    else horizons
+                )
+                if not base_horizons:
+                    continue
                 pred = _predictions(
-                    baseline, series, list(features.horizons_h), want[name], split.train, timezone
+                    baseline, series, base_horizons, want[name], split.train, timezone
                 )
                 actual = series.reindex(want[name])
                 overall[baseline] = {

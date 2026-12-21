@@ -14,6 +14,7 @@ import calendar
 import json
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -228,14 +229,47 @@ def _default_fetcher(url: str, *, retries: int, backoff_factor: float) -> str:
     raise ClimateError(f"failed to download {url}: {last_error}") from last_error
 
 
+def _source_raw_paths(raw_dir: Path, source: ClimateSourceConfig) -> list[Path]:
+    """Return configured raw file plus any immutable refresh snapshots, oldest first."""
+    base = raw_dir / source.filename
+    paths: list[Path] = []
+    if base.is_file():
+        paths.append(base)
+    snapshots = sorted(
+        path
+        for path in raw_dir.glob(f"{base.stem}.*{base.suffix}")
+        if path.is_file() and path != base
+    )
+    paths.extend(snapshots)
+    return paths
+
+
+def _snapshot_path(raw_dir: Path, source: ClimateSourceConfig, *, now: datetime) -> Path:
+    base = raw_dir / source.filename
+    stamp = now.astimezone(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    candidate = base.with_name(f"{base.stem}.{stamp}{base.suffix}")
+    counter = 1
+    while candidate.exists():
+        candidate = base.with_name(f"{base.stem}.{stamp}_{counter}{base.suffix}")
+        counter += 1
+    return candidate
+
+
 def download_climate(
     site_id: str,
     root: Path | None = None,
     *,
     fetcher: Callable[[str], str] | None = None,
     sources: tuple[str, ...] | None = None,
+    refresh: bool = False,
+    now: datetime | None = None,
 ) -> list[Path]:
-    """Download configured raw climate files; existing files are never overwritten."""
+    """Download configured raw climate files; existing files are never overwritten.
+
+    With ``refresh=True`` a source that already has raw files is fetched again
+    and, if its content changed, written as a new immutable timestamped
+    snapshot next to the original file (the original is never rewritten).
+    """
     base = Path(root) if root is not None else project_root()
     load_site(site_id, base)
     config = load_climate(base)
@@ -248,15 +282,23 @@ def download_climate(
             f"unknown climate source(s) {unknown}; configured: {sorted(config.sources)}"
         )
     written: list[Path] = []
+    current_time = now or datetime.now(UTC)
     for name in selected:
         source = config.sources[name]
-        path = raw_dir / source.filename
-        if path.exists() and path.stat().st_size > 0:
+        existing = _source_raw_paths(raw_dir, source)
+        if existing and not refresh:
             continue
         if fetcher is not None:
             text = fetcher(source.url)
         else:
             text = _default_fetcher(source.url, retries=config_retries(base), backoff_factor=0.2)
+        latest = existing[-1] if existing else None
+        if latest is not None and latest.read_text(encoding="utf-8") == text:
+            continue
+        if latest is None:
+            path = raw_dir / source.filename
+        else:
+            path = _snapshot_path(raw_dir, source, now=current_time)
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(text, encoding="utf-8", newline="\n")
         tmp.replace(path)
@@ -297,14 +339,20 @@ def clean_climate(
     frames: list[pd.DataFrame] = []
     source_rows: dict[str, int] = {}
     for name, source in config.sources.items():
-        path = raw_dir / source.filename
-        if not path.is_file():
+        paths = _source_raw_paths(raw_dir, source)
+        if not paths:
             continue
-        parsed = _parse_source(path.read_text(encoding="utf-8"), source)
-        family = "oni" if source.format == "oni" else "mjo"
-        parsed = parsed.assign(source=parsed.attrs.get("source") or family)
-        source_rows[name] = int(len(parsed))
-        frames.append(parsed)
+        parsed_frames: list[pd.DataFrame] = []
+        for path in paths:
+            parsed = _parse_source(path.read_text(encoding="utf-8"), source)
+            family = "oni" if source.format == "oni" else "mjo"
+            parsed_frames.append(parsed.assign(source=parsed.attrs.get("source") or family))
+        parsed_source = pd.concat(parsed_frames, ignore_index=True, sort=False)
+        parsed_source = parsed_source.drop_duplicates(
+            subset=["source", "valid_time"], keep="last"
+        ).reset_index(drop=True)
+        source_rows[name] = int(len(parsed_source))
+        frames.append(parsed_source)
     if not frames:
         raise ClimateError(
             f"no raw climate files found in {raw_dir}; run "

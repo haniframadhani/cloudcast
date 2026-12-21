@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import cloudcast.models.sequence_bundle as sequence_bundle_module
 from cloudcast.features.windows import WindowScaler
 from cloudcast.models.sequence import require_torch
 from cloudcast.models.sequence_bundle import (
@@ -275,3 +276,38 @@ def test_gpu_saved_bundle_loads_on_cpu_with_matching_outputs(tmp_path: Path) -> 
     cpu_bundle = SequenceModelBundle.load(path, device="cpu", expected_site_id="test_site")
     cpu_predictions = cpu_bundle.predict(windows, target_features)
     np.testing.assert_allclose(gpu_predictions, cpu_predictions, atol=1e-4)
+
+
+def test_load_onnx_bundle_passes_target_ranges_mapping(tmp_path: Path, monkeypatch) -> None:
+    """Regression: ONNX load must pass the named ranges mapping, not an ordered list."""
+    from cloudcast.models.bundle_guard import sha256_file
+
+    directory = _write_bundle_metadata(tmp_path / "onnx_bundle")
+    payload = json.loads((directory / BUNDLE_FILE).read_text(encoding="utf-8"))
+    payload["target_ranges"] = {"cloud_cover": [0.0, 100.0]}
+    onnx_path = directory / "model.onnx"
+    onnx_path.write_bytes(b"fake-onnx")
+    digest = sha256_file(onnx_path)
+    payload["onnx_file"] = "model.onnx"
+    payload["onnx_sha256"] = digest
+    (directory / BUNDLE_FILE).write_text(json.dumps(payload), encoding="utf-8")
+    (directory / SCALER_FILE).write_text(json.dumps(_scaler_payload(("a", "b"))), encoding="utf-8")
+
+    captured: dict = {}
+
+    class _FakeRuntime:
+        def predict(self, windows: np.ndarray, target_features: np.ndarray) -> np.ndarray:
+            return np.zeros((1, 1, 2), dtype=np.float64)
+
+    def fake_load_runtime(path: Path, **kwargs) -> _FakeRuntime:
+        captured["path"] = path
+        captured.update(kwargs)
+        return _FakeRuntime()
+
+    monkeypatch.setattr(sequence_bundle_module, "load_onnx_runtime", fake_load_runtime)
+    loaded = SequenceModelBundle.load(directory, expected_site_id="test_site")
+    assert loaded.backend == "onnx"
+    assert isinstance(captured["target_ranges"], dict)
+    assert captured["target_ranges"] == {"cloud_cover": (0.0, 100.0)}
+    assert loaded.target_ranges == {"cloud_cover": (0.0, 100.0)}
+    assert loaded.predict(np.zeros((1, 4, 2)), np.zeros((1, 2, 1))).shape == (1, 1, 2)

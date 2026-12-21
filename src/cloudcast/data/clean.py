@@ -59,7 +59,7 @@ def read_source_csvs(raw_dir: Path, source: str) -> tuple[pd.DataFrame, list[Pat
     if TIME_COLUMN not in frame.columns:
         raise CleanError(f"{paths[0]}: missing {TIME_COLUMN!r} column")
     frame[TIME_COLUMN] = pd.to_datetime(frame[TIME_COLUMN], utc=True, format="ISO8601")
-    frame = frame.sort_values(TIME_COLUMN)
+    frame = frame.sort_values(TIME_COLUMN, kind="mergesort")
     duplicates = int(frame[TIME_COLUMN].duplicated().sum())
     frame = frame.drop_duplicates(TIME_COLUMN, keep="last").reset_index(drop=True)
     frame = frame.drop(columns=[name for name in DERIVED_COLUMNS if name in frame.columns])

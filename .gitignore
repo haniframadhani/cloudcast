@@ -30,6 +30,9 @@ experiments/*/*/checkpoints/
 # files are the tracked experiment record (EVALUATION.md §8).
 experiments/*/*/predictions.parquet
 
+# Generated forecast outputs (derived; reproducible from a bundle + interim data)
+forecasts/
+
 # Machine facts for the current machine only (AGENTS.md rule 13)
 LOCAL_ENVIRONMENT.md
 

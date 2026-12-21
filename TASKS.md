@@ -4,11 +4,11 @@
 
 Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human decision. Update after every task.
 
-## Current state (handoff — 2026-12-18)
+## Current state (handoff — 2026-12-21)
 
-**Phases 4 and 5 are done (code, tests and human-run experiment grids). Phase 6 code and human-run results are recorded (quantile 80% coverage acceptance still fails). Phase 7 optional extensions (T7.1 NWP post-processing, T7.3 observation validation, T7.4 climate indices, T7.5 multi-task learning) are implemented, their human-run experiments are recorded, and Phase 7 is closed (2026-12-19). T7.1 showed no measurable gain under the current split, T7.3 validated against satellite and station observations, T7.4 showed no measurable gain, and T7.5 has a single seed only. T7.2 is dropped by policy. Phase 8 is not started.**
+**Phases 4 and 5 are done (code, tests and human-run experiment grids). Phase 6 code and human-run results are recorded (quantile 80% coverage acceptance still fails). Phase 7 optional extensions (T7.1 NWP post-processing, T7.3 observation validation, T7.4 climate indices, T7.5 multi-task learning) are implemented, their human-run experiments are recorded, and Phase 7 is closed (2026-12-19). T7.1 showed no measurable gain under the current split, T7.3 validated against satellite and station observations, T7.4 showed no measurable gain, and T7.5 has a single seed only. T7.2 is dropped by policy. Phase 8 packaging is implemented (code, CLI, tests, docs) in the working tree on top of `106fd7b` (uncommitted; the human commits) and its human-run `export`/`list-models`/`predict` validation passed (2026-12-20); the promotion guard was verified to refuse a worse validation MAE. Phase 8 packaging is closed (2026-12-21): retraining stays manual (T8.1j) and no hosted service/scheduled job is added (T8.4). The local Streamlit inference GUI (T8.5) and 7-day horizon support (T8.6) are implemented; the human-run 1–168 h TCN training/evaluation/export (`20261221T011007Z_106fd7b`) and a 168-row `predict` run completed on 2026-12-21. Phase 8 is closed.**
 
-- **Git state**: Phase 7 code, configs, tests, docs and experiment metadata are committed on top of the Phase 6 commit `5ed74f5` (close-out 2026-12-19). The Phase 7 human-run experiments ran before that commit, so their `git_hash` is `5ed74f5`; Phase 4 runs record `6e3820a`, Phase 5 `05a4eca`, Phase 6 `515b992`. All training/download/validation commands are human-run (AGENTS.md rule 11). Phase 8 is not started.
+- **Git state**: Phase 7 code, configs, tests, docs and experiment metadata are committed (close-out 2026-12-19). The Phase 7 human-run experiments ran before that commit, so their `git_hash` is `5ed74f5`; Phase 4 runs record `6e3820a`, Phase 5 `05a4eca`, Phase 6 `515b992`. All training/download/validation commands are human-run (AGENTS.md rule 11). Phase 8 code, CLI wiring, tests and docs are implemented in the working tree on top of `106fd7b` (close-out 2026-12-19), left uncommitted for the human to review and commit (AGENTS.md rule 15); the human-run `export`, `list-models`, `promote` guard and `predict` checks passed on 2026-12-20, and the 7-day TCN train/evaluate/export and `predict` checks passed on 2026-12-21.
 - **Artifacts**: runs live in `experiments/<site_id>/<run_id>/` (`config.yaml`, `git_hash.txt`, `metrics.json`, `metrics.md`, `notes.md`, `predictions.parquet`, plus `comparison.json/md` after `evaluate --run`); ablations in `experiments/<site_id>/<run_id>_ablations/`; bundles in `models/<site_id>/<run_id>/<target>/h_XX/`. `models/` and `data/` are git-ignored. Experiment records are tracked **except `predictions.parquet`** (git-ignored: 134 MB of per-row output; the tracked metadata/comparison files are ~8 MB). Nothing is deleted from disk. `evaluate --run` needs `predictions.parquet`, so re-running a comparison requires re-training or keeping the local file.
 - **Phase 4 results** (all human-run, example site, `era5`, target `cloud_cover`, test 2024-01-01 → 2026-12-05, h=1–24, acceptance rule is h≥3):
   - Best point model: raw LightGBM L1 — baseline `20261214T040552Z_6e3820a` test MAE 13.564 (bias +5.95), search-long `20261215T090858Z_6e3820a` 13.540; tied within noise, prefer the simpler baseline. Ridge `20261214T035744Z_6e3820a` 14.588.
@@ -16,7 +16,7 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human dec
   - Ruled out for the point model: L2 (`configs/lgbm_l2.yaml`, `20261214T104208Z_6e3820a`, MAE 14.552, bias +0.98 — bias fixed, MAE worse); per-horizon validation bias calibration (`configs/lgbm_calibrated.yaml`, `20261215T115627Z_6e3820a`, MAE 15.145, bias −0.49 — keep `calibrate_bias: false`); more boosting rounds (1200 vs 3000 identical: tuning is exhausted).
   - Ablation (validation only, `20261215T040849Z_6e3820a_ablations`): drop `moisture` +0.170 MAE, `pressure` +0.018, `radiation` −0.001; full drop-one-at-a-time not run.
   - Detailed notes are under T4.1–T4.7 below.
-- **Reusable for Phase 5**: `features/` package (`load_interim`, `build_issue_features`, `build_direct_dataset`), `models/split.py::chronological_split` (192 h purge), `models/baselines.py`, `utils/metrics.py`, `utils/device.py::get_device`, `utils/repro.py`, the `train.py` experiment-record writer, and the checksummed bundle pattern in `models/tabular_bundle.py`. There is no `export`/`promote`/`list-models`/`predict` yet (Phase 8; CLI exits 2).
+- **Reusable for Phase 5**: `features/` package (`load_interim`, `build_issue_features`, `build_direct_dataset`), `models/split.py::chronological_split` (192 h purge), `models/baselines.py`, `utils/metrics.py`, `utils/device.py::get_device`, `utils/repro.py`, the `train.py` experiment-record writer, and the checksummed bundle pattern in `models/tabular_bundle.py`. Phase 8 adds `export`/`promote`/`list-models`/`predict` (see the Phase 8 section).
 - **Environment**: check with `python -m cloudcast setup-check` (do not assume another machine; machine facts belong only in the git-ignored `LOCAL_ENVIRONMENT.md`). Phase 5 needs the PyTorch extra (`.[dl]`) and, for ONNX export, `.[inference]`.
 
 ## Phase 0 — Setup (M0)
@@ -104,7 +104,7 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human dec
   - Transformer seed 1 hit the epoch cap (`early_stopped=False`, best epoch 24/25); all other runs early-stopped. Raising `max_epochs` is the only untested lever, expected gain ≲0.03 MAE.
   - Bounded vs unbounded (seed 0 only, `gru_unbounded` `20261216T112443Z_05a4eca`): sigmoid 13.356 vs clip 13.883 test MAE and 22/22 vs 21/22 horizons — **keep `output: sigmoid`**; the clip variant is not being extended to 3 seeds.
   - Run IDs — GRU seed 0/1/2: `20261216T090328Z`, `20261216T115910Z`, `20261216T132657Z`; LSTM: `20261216T093234Z`, `20261216T121217Z`, `20261216T134040Z`; TCN: `20261216T095656Z`, `20261216T122258Z`, `20261216T134921Z`; Transformer: `20261216T103959Z`, `20261216T125348Z`, `20261216T142148Z` (all `_05a4eca`). The duplicate GRU seed-0 run `20261216T110708Z_05a4eca` was removed from the experiment tree, so `compare-models` now reports 3 seeds for all four groups; its orphan model bundle was also removed on 2026-12-19.
-  - Still open: GPU benchmark (no GPU visible) and ONNX/onnxruntime export (Phase 8).
+  - At Phase 5 close: GPU benchmark (no GPU visible) and ONNX/onnxruntime export were still open; ONNX/onnxruntime export was delivered in Phase 8 (T8.1b), while the GPU benchmark remains untested on this machine.
 - Code: `src/cloudcast/features/windows.py` (causal windows ending at `t0`, deterministic target-time calendar/solar features, train-only `WindowScaler`/`WindowedDataset`), `src/cloudcast/models/sequence.py` + `sequence_params.py` (GRU, LSTM, causal TCN, small Transformer; multi-horizon head; sigmoid×100/`clip`; masked L1/Huber/MSE), `models/checkpoint.py` (safetensors weights + optimizer, JSON metadata/RNG, no pickle), `models/sequence_bundle.py` (checksummed `weights.safetensors` + `scaler.json` + `bundle.json`), `train_sequence.py` (chronological split with 192 h purge, early stopping, Plateau/Cosine LR, gradient clipping, `num_threads`, `best`/`last` checkpoints, `--resume`, experiment record + `train_log.jsonl`), `compare_models.py` (multi-seed mean±sample std, deltas/skill vs Phase 4 LightGBM baseline), `benchmark.py` (synthetic CPU/GPU step timing).
 - Configs: `configs/gru_baseline.yaml`, `gru_unbounded.yaml` (`output: clip`), `lstm_baseline.yaml`, `tcn_baseline.yaml`, `transformer_baseline.yaml`; `configs/train.yaml` has `num_threads: 4`; `pyproject.toml` `.[dl]` adds `safetensors`. Weights/checkpoints/bundles stay git-ignored (`.gitignore`: `experiments/*/*/checkpoints/`, `models/*/*/`).
 - CLI: `train` dispatches sequence configs and adds `--seed`/`--resume` (rejected for tabular configs); `compare-models`, `benchmark`; `evaluate --run` reuses Phase 4 comparison. Default `pytest` passes without torch/safetensors; real forward/training/bundle/GPU→CPU tests are `@pytest.mark.needs_run` (19 tests, skipped by default).
@@ -238,20 +238,73 @@ Legend: `[ ]` todo · `[~]` in progress · `[x]` done · **(H)** needs human dec
   - Result (human-run, closed 2026-12-19): seed 0 `20261218T115539Z_5ed74f5` cloud test MAE **13.365** (RMSE 22.166, bias +6.608; val 11.249); comparison test h≥3 MAE 13.847, beats all three baselines at 22/22 horizons. Auxiliary targets: precipitation test MAE 0.306 (RMSE 0.834, bias −0.291), shortwave_radiation 37.938 (RMSE 73.879, bias +2.797). Compared with `gru_baseline` 3-seed mean 13.398 ± 0.073 this is within noise; seeds 1–2 were not run, so treat the multi-task result as provisional.
 
 ## Phase 8 — Packaging (M6)
-- [ ] T8.1 `predict` CLI: fetch latest data → forecast next 24–72 h, using only the exported bundle
-- [ ] T8.1f Model registry: `models/<site_id>/<version>/`, `latest.json`, `list-models`, `promote` (only if validation metric beats current, unless `--force`)
-- [ ] T8.1g Load-time checks: SHA-256 of files, site match, library-version warning; clear error if no model exists ("run `train` first")
-- [ ] T8.1h Test (`needs_run`, human/CI only): train → save → delete in-memory model → `predict` from disk reproduces the same forecast without any training code path
-- [ ] T8.1i `.gitignore` for `models/` and `experiments/*/checkpoints/`; README note on sharing weights (Git LFS / release assets)
-- [ ] T8.1j **(H)** Retrain policy: manual only, or scheduled (e.g. monthly with new data) plus drift alert?
-- [ ] T8.1a Bundle format + loader: weights/ONNX, scaler, feature order, horizons, site metadata, training range, library versions
-- [ ] T8.1b ONNX export of GRU/TCN + parity test (PyTorch vs onnxruntime within tolerance); LightGBM native export
-- [ ] T8.1c Inference guard: refuse if input lat/lon does not match the bundle's site
-- [ ] T8.1d Cross-OS test (`needs_run`, human/CI only): train a tiny model on Linux, run inference on Windows and macOS (CI)
-- [ ] T8.1e `new-site` recipe: copy site config → download → train → evaluate → export; document in README
-- [ ] T8.2 Model card (data, limits, metrics, intended use)
-- [ ] T8.3 README with quick start; final report with plots
-- [ ] T8.4 **(H)** Optional service (FastAPI) / scheduled job
+**Status: done (2026-12-21) — human-run packaging validation passed; retraining is manual and no hosted service is added. T8.5 (Streamlit GUI) and T8.6 (7-day horizon support) are implemented, with the 1–168 h training/evaluation/export and `predict` checks run by the human.**
+- [x] T8.1 `predict` CLI: fetch latest data → forecast next 24–72 h, using only the exported bundle
+  - Implemented in `src/cloudcast/inference.py` + CLI (`--site`, `--model`, `--refresh`, `--issue-time`, `--out-dir`). The issue time defaults to the latest valid interim row; explicit times must exist in the interim table. Output `forecast.{csv,json,md}` under `forecasts/<site_id>/<version>/` (or `--out-dir`), with `issue_time`, `target_time`, `horizon_h`, `target`, `target_role`, `is_primary`, `y_pred`, quantile `y_q<level>` and classifier `y_prob_<label>`/`y_class_pred` columns.
+  - Human-run validation passed (2026-12-20): active LightGBM `20261220T044904Z_106fd7b`, issue time `2026-12-05T15:00:00Z`, 24 rows, no warnings, `forecast.{csv,json,md}` written under `forecasts/<site_id>/<version>/`.
+- [x] T8.1f Model registry: `models/<site_id>/<version>/`, `latest.json`, `list-models`, `promote` (only if validation metric beats current, unless `--force`)
+  - Implemented in `src/cloudcast/packaging.py` + CLI. Version id = run id; package root has `bundle.json`, `model_card.md`, `config.yaml`, `metrics.json` plus checksums. First version promotes unconditionally; later versions need lower primary-target validation MAE unless `--force`.
+  - Human-run check (2026-12-20): `list-models` listed four exported packages with LightGBM `20261220T044904Z_106fd7b` active (validation MAE 11.0673); `promote` correctly refused TCN `20261220T231301Z_106fd7b` (11.1558) without `--force`.
+- [x] T8.1g Load-time checks: SHA-256 of files, site match, library version warning; clear error if no model exists ("run `train` first")
+  - `src/cloudcast/models/bundle_guard.py` (`sha256_file`, `verify_site_match`), guards in `src/cloudcast/models/tabular_bundle.py` and `src/cloudcast/models/sequence_bundle.py`, package verification in `src/cloudcast/packaging.py::verify_package`, and library-version warnings.
+- [x] T8.1h Test (`needs_run`, human/CI only): train → save → delete in-memory model → `predict` from disk reproduces the same forecast without any training code path
+  - `tests/test_packaging.py::test_export_sequence_onnx_parity_and_torch_free_load` builds a tiny sequence bundle, exports ONNX, deletes the in-memory model (`bundle.model = None`) and compares ONNX-loaded predictions with the original; `tests/test_inference.py::test_tabular_lightgbm_quantile_and_classifier_inference` fits native LightGBM quantile/classifier bundles and predicts from disk. Real-light dependencies are `needs_run`.
+- [x] T8.1i `.gitignore` for `models/` and `experiments/*/checkpoints/`; README note on sharing weights (Git LFS / release assets)
+  - `.gitignore` now also ignores `forecasts/`; README documents Git LFS / release assets / shared folder.
+- [x] T8.1j **(H)** Retrain policy: manual only, or scheduled (e.g. monthly with new data) plus drift alert?
+  - Resolved 2026-12-21 (human): **manual only**. The human runs `train` when needed; no scheduler or drift alert is added. `predict` never retrains.
+- [x] T8.1a Bundle format + loader: weights/ONNX, scaler, feature order, horizons, site metadata, training range, library versions
+  - `src/cloudcast/models/tabular_bundle.py`, `src/cloudcast/models/sequence_bundle.py`, `src/cloudcast/models/sequence_onnx.py`; package manifests record library versions.
+- [x] T8.1b ONNX export of GRU/TCN + parity test (PyTorch vs onnxruntime within tolerance); LightGBM native export
+  - `src/cloudcast/models/sequence_onnx.py::export_sequence_onnx` uses `onnx`/`onnxruntime`, parity tolerance `PARITY_ATOL=1e-3`, `PARITY_RTOL=1e-3`; LightGBM/Ridge native formats already existed. Recent PyTorch's default ONNX exporter also needs `onnxscript`, so it is now part of the `inference` extra and checked with a clear error.
+- [x] T8.1c Inference guard: refuse if input lat/lon does not match the bundle's site
+  - `verify_site_match` tolerance default `1e-3` degrees; bundle loaders and `verify_package` enforce site id/coordinates.
+- [x] T8.1d Cross-OS test (`needs_run`, human/CI only): train a tiny model on Linux, run inference on Windows and macOS (CI)
+  - `.github/workflows/package-smoke.yml` installs CPU PyTorch plus `.[dev,ml,dl,inference]` on ubuntu/windows/macos and runs the `needs_run` package/ONNX/inference tests, then the default suite.
+- [x] T8.1e `new-site` recipe: copy site config → download → train → evaluate → export; document in README
+  - `.opencode/skills/new-site/SKILL.md` and README Quick start now include download, clean, train, evaluate, export, promote, list-models and predict.
+- [x] T8.2 Model card (data, limits, metrics, intended use)
+  - `src/cloudcast/packaging.py::render_model_card` writes `model_card.md` in each package (intended use, model/data, recorded metrics, limitations, integrity/provenance, library versions).
+- [x] T8.3 README with quick start; final report with plots
+  - README Quick start and "Packaging and registry" sections added; final human-run summary is `reports/final_report.md` (points to the existing per-run `plots/` files).
+- [x] T8.4 **(H)** Optional service (FastAPI) / scheduled job
+  - Resolved 2026-12-21 (human): **not needed**. The deliverable stays CLI-only; no FastAPI service or scheduled job is added.
+- [x] T8.5 Streamlit local inference GUI (`.[gui]`, local browser app)
+  - Implementation complete (code/tests/docs): optional `.[gui]` extra (`streamlit>=1.57`) in `pyproject.toml`; pure helpers in `src/cloudcast/gui.py` and lazy-Streamlit app in `src/cloudcast/gui_app.py` (`render_forecast` + `main`). Streamlit is imported only inside `main`, so the base install and default tests work without it.
+  - Site dropdown lists every `configs/sites/*.yaml`; model dropdown lists all exported versions in `models/<site_id>/` (same discovery as `list-models`) and passes the chosen version explicitly to `run_prediction`; no `promote` required and `latest.json` untouched.
+  - Refresh before predicting calls the existing `run_prediction(..., refresh=True)`: `refresh_site_data` writes a new date-tagged tail file with 7-day overlap (raw files stay immutable; cleaning prefers newer duplicate hours), rebuilds the interim table, and for bundles that use climate features downloads changed climate files as immutable timestamped snapshots and re-cleans them (`download_climate(refresh=True)` / multi-file `clean_climate`). The app reports actual issue time and warns when behind current time (archive lag).
+  - The app calls `run_prediction` only; never trains/fine-tunes/exports/mutates a bundle. Forecast warnings and output files are shown/downloadable; output files stay UTC internally (AGENTS.md rule 7).
+  - All displayed timestamps use the selected site's configured timezone (IANA `zoneinfo`, fixed longitude offset for `timezone: auto`), never machine timezone. Results are grouped by site-local calendar date with one table and one line chart per day; partial first/last days are labelled `partial day (N/24 h)`. The GUI shows the bundle's available horizons and a clear warning that a bundle not covering 168 h cannot provide 7 days (no extrapolation).
+  - Tests: `tests/test_gui.py` uses pure helpers and a fake Streamlit stub only (no real model loading/prediction), plus an AST check that Streamlit is imported lazily; refresh/climate snapshot tests use mocks/empty strings and synthetic tables.
+  - Closed (2026-12-21) as part of the Phase 8 close-out at the user's instruction; covered by `tests/test_gui.py` with a fake Streamlit stub. To open the local app:
+    ```sh
+    pip install -e ".[gui]"
+    python -m streamlit run src/cloudcast/gui_app.py
+    ```
+- [x] T8.6 7-day forecast horizon support for the GUI **(H)** — decision resolved
+  - **Resolved 2026-12-21 (human): option (a) train/export a model with `horizons_h: 1..168`.** No recursive roll-forward and no silent extrapolation of 24 h bundles.
+  - Implementation: `load_model_config`/`load_deep_model_config` parse a per-model `horizons_h` override (list or range strings `"1..168"`, `"1-168"`, `"1:168"`, comma list) into `ModelConfig.horizons_h` / `DeepModelConfig.horizons_h`; `train.py`/`train_sequence.py` apply it with `replace(features, horizons_h=...)` before split/dataset/NWP. `configs/tcn_7day.yaml` sets `horizons_h: "1..168"` with the TCN baseline settings. The derived purge gap is `max horizon + max lag = 168 + 168 = 336 h`, so 7-day run splits/metrics differ from the 1–24 h baseline.
+  - `evaluate.py::evaluate_site` accepts optional `horizons_h`/`purge_gap_h`, records them, and evaluates `diurnal_persistence` only for horizons <= 24 h (skipped if none). `compare.py` adds `baseline_report_matches`; `compare_run` and `compare_models` recompute matching baselines in memory when the shared baseline report has another horizon/purge policy, without overwriting `experiments/<site_id>/baselines/metrics.json` (missing baseline files are evaluated/written with the run policy).
+  - GUI shows available horizons and a clear warning for bundles with max horizon < 168 h; existing 1–24 h bundles remain usable. Tests cover config parsing/validation, `tcn_7day.yaml`, 336 h purge gap in tabular/sequence context and evaluation, long-horizon baseline subsetting, and in-memory matching baselines in `compare`/`compare_models`.
+  - Human-run commands completed (2026-12-21):
+    ```sh
+    python -m cloudcast train --site <site_id> --config configs/tcn_7day.yaml --device auto
+    python -m cloudcast evaluate --site <site_id> --run <run_id>
+    python -m cloudcast export --site <site_id> --run <run_id>
+    python -m cloudcast list-models --site <site_id>
+    python -m cloudcast predict --site <site_id> --model models/<site_id>/<version>
+    python -m streamlit run src/cloudcast/gui_app.py
+    ```
+  - Result (human-run, closed 2026-12-21): TCN `20261221T011007Z_106fd7b`, horizons 1–168 h, derived purge gap 336 h, CPU, 14 epochs (best 8). `cloud_cover` val MAE **12.720** (RMSE 22.197, bias +8.985); test MAE **15.915** (RMSE 25.748, bias +9.773). Test h≥3: model MAE 15.985; skill vs persistence +0.246 (165/166 h), climatology +0.139 (166/166 h), diurnal persistence +0.242 (22/166 h). The exported sequence bundle includes ONNX, and `predict` wrote 168 rows for issue time `2026-12-21T15:00:00Z`. The 7-day TCN was **not promoted**: `latest.json` still points at LightGBM `20261220T044904Z_106fd7b` (validation MAE 11.0673) because the TCN's validation MAE is higher.
+
+Human-run validation (2026-12-20, `<site_id>`):
+
+- `export` produced four packages (three sequence, one tabular); ONNX export works after adding `onnxscript` to `.[inference]`.
+- `list-models`: active `20261220T044904Z_106fd7b` (tabular LightGBM, validation MAE 11.0673); sequence TCN versions `20261220T231301Z_106fd7b` and `20261220T061617Z_106fd7b` (11.1558), LSTM `20261220T235310Z_106fd7b` (11.1996).
+- `promote` guard verified: TCN `20261220T231301Z_106fd7b` was refused because its validation MAE (11.1558) does not beat the active LightGBM (11.0673); `--force` is required to override.
+- `predict` from the active bundle: 24 rows, issue time `2026-12-05T15:00:00Z`, no warnings, `forecast.{csv,json,md}` written under `forecasts/<site_id>/<version>/`.
+
+Phase 8 packaging is **done (closed 2026-12-21)**, with retraining manual (T8.1j) and no hosted service/scheduled job (T8.4). The Streamlit GUI (T8.5) and 7-day horizon support (T8.6) are implemented; the human ran the 1–168 h TCN (`20261221T011007Z_106fd7b`: val MAE 12.720, test MAE 15.915, test h≥3 skill +0.246 vs persistence and +0.139 vs climatology), exported its ONNX bundle and produced a 168-row `predict` output. The cross-OS `needs_run` package-smoke CI run has not been observed locally; it is exercised by `.github/workflows/package-smoke.yml`. Default `pytest` (468 passed, 23 deselected) and `ruff check .` / `ruff format --check .` pass locally.
 
 ## Parking lot
 - Do we need cloud *type* or only cover?

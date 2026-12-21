@@ -1,0 +1,14 @@
+{
+  "forced": false,
+  "kind": "tabular",
+  "model": "lightgbm",
+  "previous_validation_mae": null,
+  "previous_validation_target": null,
+  "previous_version": null,
+  "promoted_utc": "2026-12-20T06:00:50.117923+00:00",
+  "site_id": "kalimantan_0.18N_117.45E",
+  "validation_mae": 11.067330015970986,
+  "validation_metric": "overall_mae",
+  "validation_target": "cloud_cover",
+  "version": "20261220T044904Z_106fd7b"
+}

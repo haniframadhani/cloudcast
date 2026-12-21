@@ -9,7 +9,6 @@ on CPU first and rebuilds the same architecture. No pickle is used.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,8 +17,14 @@ from typing import Any
 import numpy as np
 
 from cloudcast.features.windows import WindowScaler
+from cloudcast.models.bundle_guard import (
+    DEFAULT_SITE_TOLERANCE_DEG,
+    sha256_file,
+    verify_site_match,
+)
 from cloudcast.models.dependencies import MissingDependencyError
 from cloudcast.models.sequence import build_sequence_model, require_safetensors, require_torch
+from cloudcast.models.sequence_onnx import ONNX_FILE, load_onnx_runtime
 
 BUNDLE_VERSION = 1
 BUNDLE_FILE = "bundle.json"
@@ -32,11 +37,7 @@ class BundleError(ValueError):
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return sha256_file(path)
 
 
 @dataclass
@@ -58,6 +59,10 @@ class SequenceModelBundle:
     device: str = "cpu"
     quantile_levels: tuple[float, ...] = ()
     target_ranges: dict[str, tuple[float, float]] = field(default_factory=dict)
+    onnx_file: str | None = None
+    onnx_sha256: str | None = None
+    backend: str = "torch"
+    onnx_runtime: Any | None = None
 
     def _ordered_target_ranges(self) -> tuple[tuple[float, float], ...]:
         ranges: list[tuple[float, float]] = []
@@ -77,11 +82,14 @@ class SequenceModelBundle:
         converted with the train-fitted scaler (features are not scaled). Point
         bundles return ``(batch, targets, horizons)``; quantile bundles return
         ``(batch, targets, horizons, num_quantiles)`` sorted ascending. Legacy
-        bundles without ``target_ranges`` clip to [0, 100].
+        bundles without ``target_ranges`` clip to [0, 100].  ONNX bundles run
+        through ``onnxruntime`` on CPU without importing PyTorch.
         """
-        if self.model is None:
+        if self.backend == "onnx":
+            if self.onnx_runtime is None:
+                raise BundleError("bundle has no ONNX runtime; load it first")
+        elif self.model is None:
             raise BundleError("bundle has no in-memory model; load it first")
-        torch, _, _ = require_torch()
         raw = np.asarray(windows_raw, dtype=np.float32)
         if raw.ndim == 2:
             raw = raw[None, ...]
@@ -98,6 +106,14 @@ class SequenceModelBundle:
                 "target features must have shape "
                 f"(batch, {len(self.horizons)}, {len(self.target_feature_names)}), got {tf.shape}"
             )
+        if self.backend == "onnx":
+            try:
+                return self.onnx_runtime.predict(raw, tf)
+            except BundleError:
+                raise
+            except Exception as exc:  # pragma: no cover - runtime implementation error
+                raise BundleError(f"ONNX prediction failed: {exc}") from exc
+        torch, _, _ = require_torch()
         batch, window_h, channels = raw.shape
         flat = self.scaler.transform(raw.reshape(batch * window_h, channels))
         normalized = flat.reshape(batch, window_h, channels)
@@ -136,7 +152,7 @@ class SequenceModelBundle:
             name: [float(bounds[0]), float(bounds[1])]
             for name, bounds in zip(self.target_names, self._ordered_target_ranges(), strict=False)
         }
-        payload = {
+        payload: dict[str, Any] = {
             "bundle_version": BUNDLE_VERSION,
             "model_kind": self.model_kind,
             "arch_params": self.arch_params,
@@ -154,10 +170,53 @@ class SequenceModelBundle:
             "scaler_file": SCALER_FILE,
             "sha256": files,
         }
+        if self.onnx_file is not None:
+            payload["onnx_file"] = self.onnx_file
+        if self.onnx_sha256 is not None:
+            payload["onnx_sha256"] = self.onnx_sha256
         (path / BUNDLE_FILE).write_text(
             json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
         return path
+
+    def write_onnx_metadata(
+        self,
+        path: Path,
+        onnx_path: Path,
+        *,
+        library_versions: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Record an exported ONNX file and its SHA-256 in ``bundle.json``."""
+        path = Path(path)
+        onnx_path = Path(onnx_path)
+        if not onnx_path.is_file():
+            raise BundleError(f"missing ONNX model file: {onnx_path}")
+        bundle_path = path / BUNDLE_FILE
+        payload = json.loads(bundle_path.read_text(encoding="utf-8"))
+        try:
+            relative = onnx_path.resolve().relative_to(path.resolve()).as_posix()
+        except ValueError:
+            relative = onnx_path.name
+            candidate = path / relative
+            if candidate != onnx_path and not candidate.is_file():
+                raise BundleError("ONNX export must live inside the bundle directory") from None
+        digest = _sha256(onnx_path)
+        payload["onnx_file"] = relative
+        payload["onnx_sha256"] = digest
+        hashes = dict(payload.get("sha256") or {})
+        hashes[relative] = digest
+        payload["sha256"] = hashes
+        if library_versions is not None:
+            payload["library_versions"] = {
+                str(key): (None if value is None else str(value))
+                for key, value in library_versions.items()
+            }
+        bundle_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        self.onnx_file = relative
+        self.onnx_sha256 = digest
+        return payload
 
     @classmethod
     def load(
@@ -167,8 +226,19 @@ class SequenceModelBundle:
         device: str = "cpu",
         verify: bool = True,
         expected_site_id: str | None = None,
+        expected_latitude: float | None = None,
+        expected_longitude: float | None = None,
+        site_tolerance: float = DEFAULT_SITE_TOLERANCE_DEG,
+        backend: str = "auto",
     ) -> SequenceModelBundle:
-        """Load a bundle, verify checksums/site and return it on ``device``."""
+        """Load a bundle, verify checksums/site and return it on ``device``.
+
+        ``backend`` selects ``torch`` weights, the portable ONNX runtime
+        (``onnxruntime``, no PyTorch import) or ``auto`` (ONNX when exported,
+        otherwise PyTorch weights so pre-ONNX bundles keep loading).
+        """
+        if backend not in ("auto", "torch", "onnx"):
+            raise BundleError(f"unknown backend {backend!r}; use auto, torch or onnx")
         path = Path(path)
         bundle_path = path / BUNDLE_FILE
         if not bundle_path.is_file():
@@ -177,18 +247,43 @@ class SequenceModelBundle:
         if payload.get("bundle_version") != BUNDLE_VERSION:
             raise BundleError(f"unsupported bundle_version {payload.get('bundle_version')!r}")
         site = dict(payload.get("site") or {})
-        if expected_site_id is not None and site.get("site_id") != expected_site_id:
-            raise BundleError(
-                f"site mismatch: bundle is for {site.get('site_id')!r}, "
-                f"expected {expected_site_id!r}"
-            )
+        verify_site_match(
+            site,
+            expected_site_id=expected_site_id,
+            expected_latitude=expected_latitude,
+            expected_longitude=expected_longitude,
+            tolerance=site_tolerance,
+            error=BundleError,
+        )
+        sha_map = payload.get("sha256") or {}
         if verify:
-            for name, expected in (payload.get("sha256") or {}).items():
+            for name, expected in sha_map.items():
                 candidate = path / name
                 if not candidate.is_file():
                     raise BundleError(f"missing bundle file: {candidate}")
                 if _sha256(candidate) != expected:
                     raise BundleError(f"SHA-256 mismatch for {candidate}")
+        onnx_name = payload.get("onnx_file")
+        if onnx_name is None and ONNX_FILE in sha_map:
+            onnx_name = ONNX_FILE
+        if backend == "onnx" and onnx_name is None and (path / ONNX_FILE).is_file():
+            onnx_name = ONNX_FILE
+        onnx_expected = payload.get("onnx_sha256") or (
+            sha_map.get(str(onnx_name)) if onnx_name is not None else None
+        )
+        onnx_candidate = path / str(onnx_name) if onnx_name is not None else None
+        if backend == "onnx" and (onnx_candidate is None or not onnx_candidate.is_file()):
+            missing = onnx_candidate if onnx_candidate is not None else path / ONNX_FILE
+            raise BundleError(f"missing ONNX model file: {missing}")
+        use_onnx = backend == "onnx" or (
+            backend == "auto" and onnx_name is not None and onnx_candidate is not None
+        )
+        if use_onnx:
+            assert onnx_name is not None and onnx_candidate is not None
+            if not onnx_candidate.is_file():
+                raise BundleError(f"missing ONNX model file: {onnx_candidate}")
+            if verify and onnx_expected is not None and _sha256(onnx_candidate) != onnx_expected:
+                raise BundleError(f"SHA-256 mismatch for {onnx_candidate}")
         scaler_path = path / str(payload.get("scaler_file", SCALER_FILE))
         if not scaler_path.is_file():
             raise BundleError(f"missing scaler file: {scaler_path}")
@@ -214,6 +309,41 @@ class SequenceModelBundle:
                 raise BundleError(f"bundle target_ranges.{name} must satisfy low < high")
             target_ranges[name] = (low, high)
             ordered_ranges.append((low, high))
+        resolved_device = str(device)
+        if use_onnx:
+            assert onnx_candidate is not None and onnx_name is not None
+            runtime = load_onnx_runtime(
+                onnx_candidate,
+                scaler=scaler,
+                window_h=int(payload["window_h"]),
+                channel_names=channel_names,
+                target_feature_names=target_feature_names,
+                target_names=target_names,
+                horizons=horizons,
+                quantile_levels=quantile_levels,
+                target_ranges=target_ranges,
+            )
+            return cls(
+                model_kind=str(payload["model_kind"]),
+                arch_params=dict(payload.get("arch_params") or {}),
+                output_mode=str(payload.get("output", "sigmoid")),
+                window_h=int(payload["window_h"]),
+                channel_names=channel_names,
+                target_feature_names=target_feature_names,
+                target_names=target_names,
+                horizons=horizons,
+                scaler=scaler,
+                site=site,
+                metadata=dict(payload.get("metadata") or {}),
+                model=None,
+                device="cpu",
+                quantile_levels=quantile_levels,
+                target_ranges=target_ranges,
+                onnx_file=str(onnx_name),
+                onnx_sha256=onnx_expected,
+                backend="onnx",
+                onnx_runtime=runtime,
+            )
         model = build_sequence_model(
             str(payload["model_kind"]),
             input_channels=len(channel_names),
@@ -233,7 +363,7 @@ class SequenceModelBundle:
                 raise BundleError(f"missing weights file: {weights_path}")
             state_dict = st.load_file(str(weights_path), device="cpu")
             model.load_state_dict(state_dict)
-            model.to(device=torch.device(device))
+            model.to(device=torch.device(resolved_device))
             model.eval()
         except MissingDependencyError:
             raise
@@ -252,7 +382,10 @@ class SequenceModelBundle:
             site=site,
             metadata=dict(payload.get("metadata") or {}),
             model=model,
-            device=str(device),
+            device=resolved_device,
             quantile_levels=quantile_levels,
             target_ranges=target_ranges,
+            onnx_file=str(onnx_name) if onnx_name is not None else None,
+            onnx_sha256=onnx_expected,
+            backend="torch",
         )

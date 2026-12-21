@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from cloudcast.models.bundle_guard import DEFAULT_SITE_TOLERANCE_DEG, verify_site_match
 from cloudcast.models.gbm import (
     GbmClassifierModel,
     GbmModel,
@@ -210,8 +211,17 @@ class TabularModelBundle:
         return path
 
     @classmethod
-    def load(cls, path: Path, *, verify: bool = True) -> TabularModelBundle:
-        """Load a bundle, verify checksums and return it with an in-memory model."""
+    def load(
+        cls,
+        path: Path,
+        *,
+        verify: bool = True,
+        expected_site_id: str | None = None,
+        expected_latitude: float | None = None,
+        expected_longitude: float | None = None,
+        site_tolerance: float = DEFAULT_SITE_TOLERANCE_DEG,
+    ) -> TabularModelBundle:
+        """Load a bundle, verify checksums/site and return it with an in-memory model."""
         path = Path(path)
         bundle_path = path / BUNDLE_FILE
         if not bundle_path.is_file():
@@ -219,6 +229,15 @@ class TabularModelBundle:
         payload = json.loads(bundle_path.read_text(encoding="utf-8"))
         if payload.get("bundle_version") != BUNDLE_VERSION:
             raise BundleError(f"unsupported bundle_version {payload.get('bundle_version')!r}")
+        site = dict(payload.get("site") or {})
+        verify_site_match(
+            site,
+            expected_site_id=expected_site_id,
+            expected_latitude=expected_latitude,
+            expected_longitude=expected_longitude,
+            tolerance=site_tolerance,
+            error=BundleError,
+        )
         if verify:
             for name, expected in payload.get("sha256", {}).items():
                 candidate = path / name
@@ -273,7 +292,7 @@ class TabularModelBundle:
             target=str(payload["target"]),
             feature_names=feature_names,
             horizons=tuple(int(h) for h in payload["horizons"]),
-            site=dict(payload.get("site") or {}),
+            site=site,
             metadata=dict(payload.get("metadata") or {}),
             model=model,
             bias=float(payload.get("bias", 0.0)),
