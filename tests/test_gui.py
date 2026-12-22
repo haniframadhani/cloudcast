@@ -231,6 +231,9 @@ class _FakeStreamlit:
     def line_chart(self, frame: pd.DataFrame, **kwargs: Any) -> None:
         self.calls.append(("line_chart", (frame, kwargs)))
 
+    def echarts_chart(self, spec: dict[str, Any], **kwargs: Any) -> None:
+        self.calls.append(("echarts_chart", (spec, kwargs)))
+
     def columns(self, count: int) -> list[_FakeColumn]:
         return [_FakeColumn(self) for _ in range(count)]
 
@@ -299,11 +302,29 @@ def test_render_forecast_shows_site_time_days_warnings_and_downloads(
     assert dataframes[0][0]["target_time"].tolist()[0] == "2020-01-01 01:00:00"
     assert dataframes[0][1]["width"] == "stretch"
     assert dataframes[0][1]["alt"]
-    charts = [value for name, value in st.calls if name == "line_chart"]
+    charts = [value for name, value in st.calls if name == "echarts_chart"]
     assert len(charts) == 2
     assert charts[0][1]["width"] == "stretch"
     assert charts[0][1]["alt"]
-    assert charts[0][1]["x_label"] == "Site local time"
+    spec = charts[0][0]
+    assert spec["xAxis"]["name"] == "Site local time"
+    assert spec["xAxis"]["axisLabel"]["show"] is True
+    assert spec["xAxis"]["axisLabel"]["interval"] == 0
+    assert spec["xAxis"]["axisTick"]["interval"] == 0
+    assert spec["xAxis"]["splitLine"]["show"] is True
+    assert spec["xAxis"]["splitLine"]["interval"] == 0
+    assert spec["xAxis"]["splitLine"]["lineStyle"]["type"] == "dotted"
+    assert spec["xAxis"]["splitLine"]["lineStyle"]["width"] == 1
+    assert spec["xAxis"]["splitLine"]["lineStyle"]["color"] == "#8c8c8c"
+    assert spec["yAxis"]["name"] == "Forecast (%)"
+    assert spec["yAxis"]["splitLine"]["lineStyle"]["type"] == "dotted"
+    assert spec["dataset"]["source"]["target_time"].tolist() == [
+        "2020-01-01 01:00:00",
+        "2020-01-01 02:00:00",
+    ]
+    assert spec["dataset"]["source"]["hour"].tolist() == ["01:00", "02:00"]
+    assert [series["name"] for series in spec["series"]] == ["cloud_cover"]
+    assert [series["encode"]["x"] for series in spec["series"]] == ["hour"]
     download_calls = [value for name, value in st.calls if name == "download_button"]
     assert len(download_calls) == 3
     assert {call["file_name"] for call in download_calls} == {

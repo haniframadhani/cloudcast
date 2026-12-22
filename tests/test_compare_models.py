@@ -215,8 +215,10 @@ def test_comparison_rejects_incompatible_runs_and_baseline() -> None:
             ),
         ),
     ]
-    with pytest.raises(ComparisonError, match="not comparable"):
+    with pytest.raises(ComparisonError, match="not comparable") as excinfo:
         build_model_comparison("test_site", runs, _baseline_report())
+    assert "splits" in str(excinfo.value)
+    assert "--run/--runs" in str(excinfo.value)
 
     baseline = _metrics(
         model="lightgbm",
@@ -306,6 +308,121 @@ def test_compare_models_accepts_selected_runs_and_baseline_override(tmp_path: Pa
     assert set(payload["targets"]["cloud_cover"]["groups"]) == {"gru_baseline"}
     assert payload["targets"]["cloud_cover"]["baseline"]["run_id"] == "custom"
     assert (tmp_path / "out" / REPORT_MD).is_file()
+
+
+def test_compare_models_explicit_runs_ignore_incompatible_baseline_run(tmp_path: Path) -> None:
+    baseline_dir = tmp_path / "experiments" / "test_site" / "baselines"
+    baseline_dir.mkdir(parents=True)
+    long_horizons = [1, 3, 168]
+    long_baseline = _baseline_report()
+    long_baseline["horizons_h"] = long_horizons
+    (baseline_dir / "metrics.json").write_text(json.dumps(long_baseline), encoding="utf-8")
+
+    # Old 1-24 h LightGBM run: not compatible with the selected 7-day run.
+    _write_run(
+        tmp_path,
+        "old_lgbm",
+        _metrics(model="lightgbm", experiment_name=None, run_id="old_lgbm"),
+    )
+    long_run = _metrics(run_id="gru_7")
+    long_run["horizons_h"] = long_horizons
+    long_run["purge_gap_h"] = 336
+    for split_name, offset in (("val", 4.0), ("test", 5.0)):
+        long_run["target_metrics"]["cloud_cover"][split_name]["per_horizon"] = [
+            {"horizon_h": h, "mae": offset + i, "rmse": offset + i + 2, "bias": 0.5, "n": 100}
+            for i, h in enumerate(long_horizons)
+        ]
+    _write_run(tmp_path, "gru_7", long_run)
+
+    payload = compare_models("test_site", run_ids=["gru_7"], root=tmp_path)
+    assert payload["baseline_run"] is None
+    assert "gru_baseline" in payload["targets"]["cloud_cover"]["groups"]
+    assert "baseline" not in payload["targets"]["cloud_cover"]
+
+
+def _long_metrics(
+    run_id: str,
+    *,
+    model: str,
+    experiment_name: str,
+    test_end: str,
+) -> dict:
+    metrics = _metrics(
+        model=model,
+        experiment_name=experiment_name,
+        run_id=run_id,
+        splits={**SPLITS, "test": f"2024-01-01T00:00:00+00:00 .. {test_end}"},
+    )
+    metrics["horizons_h"] = [1, 3, 168]
+    metrics["purge_gap_h"] = 336
+    for split_name, offset in (("val", 4.0), ("test", 5.0)):
+        metrics["target_metrics"]["cloud_cover"][split_name]["per_horizon"] = [
+            {"horizon_h": h, "mae": offset + i, "rmse": offset + i + 2, "bias": 0.5, "n": 100}
+            for i, h in enumerate(metrics["horizons_h"])
+        ]
+    return metrics
+
+
+def test_compare_models_days_selects_policy_and_newest_snapshot(tmp_path: Path) -> None:
+    baseline_dir = tmp_path / "experiments" / "test_site" / "baselines"
+    baseline_dir.mkdir(parents=True)
+    long_baseline = _baseline_report()
+    long_baseline["horizons_h"] = [1, 3, 168]
+    long_baseline["purge_gap_h"] = 336
+    (baseline_dir / "metrics.json").write_text(json.dumps(long_baseline), encoding="utf-8")
+
+    # A 1-24 h run and an older 7-day snapshot must not enter the 7-day report.
+    _write_run(
+        tmp_path,
+        "short_lgbm",
+        _metrics(model="lightgbm", experiment_name=None, run_id="short_lgbm"),
+    )
+    _write_run(
+        tmp_path,
+        "old7",
+        _long_metrics(
+            "old7",
+            model="gru",
+            experiment_name="gru_7day",
+            test_end="2025-12-31T23:00:00+00:00",
+        ),
+    )
+    for run_id, model, label in (
+        ("new7_gru", "gru", "gru_7day"),
+        ("new7_lstm", "lstm", "lstm_7day"),
+        ("new7_lgbm", "lightgbm", "lgbm_7day"),
+    ):
+        _write_run(
+            tmp_path,
+            run_id,
+            _long_metrics(
+                run_id,
+                model=model,
+                experiment_name=label,
+                test_end="2026-06-30T23:00:00+00:00",
+            ),
+        )
+
+    payload = compare_models("test_site", days=7, root=tmp_path)
+    assert payload["compatibility"]["horizons_h"] == [1, 3, 168]
+    assert payload["baseline_run"]["run_id"] == "new7_lgbm"
+    groups = payload["targets"]["cloud_cover"]["groups"]
+    assert set(groups) == {"gru_7day", "lstm_7day", "lgbm_7day"}
+    assert all("old7" not in group["run_ids"] for group in groups.values())
+    assert all("short_lgbm" not in group["run_ids"] for group in groups.values())
+
+
+def test_compare_models_days_rejects_explicit_selection_and_missing_policy(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ComparisonError, match="cannot be combined"):
+        compare_models("test_site", run_ids=["anything"], days=7, root=tmp_path)
+    baseline_dir = tmp_path / "experiments" / "test_site" / "baselines"
+    baseline_dir.mkdir(parents=True)
+    (baseline_dir / "metrics.json").write_text(json.dumps(_baseline_report()), encoding="utf-8")
+    _write_run(tmp_path, "short", _metrics(run_id="short"))
+    with pytest.raises(ComparisonError, match="no runs with a 3-day horizon"):
+        compare_models("test_site", days=3, root=tmp_path)
 
 
 def test_compare_models_error_cases(tmp_path: Path) -> None:

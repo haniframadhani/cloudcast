@@ -5,8 +5,9 @@ root ``bundle.json`` manifest (site metadata, training range, targets/horizons,
 library versions and SHA-256 for every packaged file), ``config.yaml``,
 ``metrics.json``, ``model_card.md`` and the portable model files:
 
-* sequence models: ``sequence/weights.safetensors``, ``sequence/scaler.json``
-  and the exported ``sequence/model.onnx`` (portable inference);
+* sequence models: ``sequence/weights.safetensors``, ``sequence/scaler.json``,
+  optional ``sequence/target_scaler.json`` and the exported
+  ``sequence/model.onnx`` (portable inference);
 * tabular models: one directory per ``(target, horizon)`` under
   ``<target>/h_<HH>/`` with native LightGBM/Ridge files, scaler and checksums.
 

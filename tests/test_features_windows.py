@@ -180,6 +180,33 @@ def test_build_sequence_data_scaler_is_train_only() -> None:
     assert base.target_names == ("cloud_cover",)
 
 
+def test_build_sequence_data_standardizes_target_features_with_train_only_scaler() -> None:
+    table = synthetic_hourly_table(hours=48)
+    config = _small_config()
+    site = make_site()
+    index = table.index
+    split = Split(train=index[:12], val=index[12:24], test=index[24:])
+    data = build_sequence_data(
+        table,
+        config,
+        site,
+        split,
+        targets=("cloud_cover",),
+        horizons=config.horizons_h,
+        window_h=4,
+    )
+    raw = build_target_features(data.table_index, config, site)
+    expected_scaler = fit_window_scaler(raw, split.train)
+    assert data.target_feature_scaler == expected_scaler
+    assert data.target_feature_scaler != fit_window_scaler(raw, raw.index)
+    scaled = data.target_features.to_numpy(dtype=np.float32)
+    np.testing.assert_allclose(
+        scaled, expected_scaler.transform(raw.to_numpy(dtype=np.float32)), atol=1e-6
+    )
+    train_scaled = data.target_features.loc[split.train].to_numpy(dtype=np.float32)
+    np.testing.assert_allclose(train_scaled.mean(axis=0), 0.0, atol=1e-5)
+
+
 def test_build_sequence_data_rejects_missing_targets() -> None:
     table = synthetic_hourly_table(hours=48)
     config = _small_config()

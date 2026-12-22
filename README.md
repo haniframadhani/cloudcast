@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat&amp;logo=python&amp;logoColor=white" alt="Python 3.11 or newer" />
   <img src="https://img.shields.io/badge/PyTorch-CPU%20%7C%20ROCm-EE4C2C?style=flat&amp;logo=pytorch&amp;logoColor=white" alt="PyTorch on CPU or ROCm" />
   <img src="https://img.shields.io/badge/LightGBM-4.3%2B-02569B?style=flat" alt="LightGBM 4.3 or newer" />
-  <img src="https://img.shields.io/badge/Streamlit-1.57%2B-FF4B4B?style=flat&amp;logo=streamlit&amp;logoColor=white" alt="Streamlit 1.57 or newer" />
+  <img src="https://img.shields.io/badge/Streamlit-1.65%2B-FF4B4B?style=flat&amp;logo=streamlit&amp;logoColor=white" alt="Streamlit 1.65 or newer" />
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@ cloudcast trains a separate model for one location and forecasts total, low, mid
 - **One model per location.** Every site fact — latitude, longitude, elevation, timezone, source, and date range — lives only in `configs/sites/<site_id>.yaml`. Models are never trained on several sites or reused for another site.
 - **Leakage-safe by construction.** Features use only information available at or before the forecast issue time `t0`; same-timestamp target-adjacent variables are forbidden. Splits are chronological with a derived purge gap, and scalers are fitted on train only.
 - **Point, probabilistic, and classification models.** Use Ridge or LightGBM for per-horizon point forecasts, LightGBM quantile regression or a GRU pinball model for 10/50/90 quantiles, and LightGBM multiclass models for clear/partly/mostly/overcast probabilities.
-- **Tabular and sequence families.** Train Ridge, LightGBM, GRU, LSTM, causal TCN, or a small Transformer. Optional multi-task learning adds auxiliary targets such as precipitation and shortwave radiation.
+- **Tabular and sequence families.** Train Ridge, LightGBM, GRU, LSTM, causal TCN, a small Transformer, or DLinear (trend/seasonal decomposition + linear projection). Optional multi-task learning adds auxiliary targets such as precipitation and shortwave radiation.
 - **Portable packages and torch-free inference.** Export writes a manifest, model card, checksums, native LightGBM/Ridge files, safetensors weights, and an ONNX graph. `predict` verifies the bundle and never trains.
 - **Local viewer with 7-day support.** The optional Streamlit app selects any exported version, refreshes the newest data tail, and renders one table and chart per site-local day. Bundles with a 1–168 h head cover a full 7 days; short bundles are never extrapolated.
 - **Evidence-first evaluation.** Evaluation compares every run with persistence, climatology, diurnal persistence, and a blended baseline on the same chronological split, with per-horizon metrics and block-bootstrap comparisons.
@@ -192,10 +192,14 @@ Reported metrics include MAE, RMSE, and bias per horizon; skill scores versus pe
 | LightGBM quantile | `configs/lgbm_quantile.yaml` | `y_q10`, `y_q50`, `y_q90`; q50 is also `y_pred` |
 | LightGBM classification | `configs/lgbm_classification.yaml` | `y_prob_<label>`, `y_class_pred`, calibrated class probabilities |
 | GRU, LSTM, TCN, Transformer | `configs/gru_baseline.yaml`, `lstm_baseline.yaml`, `tcn_baseline.yaml`, `transformer_baseline.yaml`, `gru_unbounded.yaml` | Multi-horizon sequence forecast |
+| DLinear | `model: dlinear` in a sequence config | Trend/seasonal moving-average decomposition projected linearly to all horizons |
 | GRU quantile | `configs/gru_quantile.yaml` | Quantile sequence forecast with pinball loss |
 | GRU multi-task | `configs/gru_multitask.yaml` | Primary cloud target plus auxiliary targets |
 | LightGBM with NWP | `configs/lgbm_nwp.yaml` | Point forecast with Previous Runs NWP features |
 | TCN 7-day | `configs/tcn_7day.yaml` | Direct 1–168 h forecast |
+| DLinear 7-day | `configs/dlinear_7day.yaml` | Direct 1–168 h forecast from a 168 h trend/seasonal window |
+| LSTM / GRU 7-day | `configs/lstm_7day.yaml`, `configs/gru_7day.yaml` | Direct 1–168 h sequence forecast |
+| LightGBM 7-day | `configs/lgbm_7day.yaml` | Direct 1–168 h per-horizon tabular forecast (168 models) |
 
 The four targets are `cloud_cover`, `cloud_cover_low`, `cloud_cover_mid`, and `cloud_cover_high`, all in percent and clipped to `[0, 100]`.
 
@@ -254,13 +258,13 @@ python -m cloudcast ablate --site <site_id> --config <config.yaml> [--groups gro
 ```sh
 python -m cloudcast evaluate --site <site_id>
 python -m cloudcast evaluate --site <site_id> --run <run_id>
-python -m cloudcast compare-models --site <site_id> [--run <run_id> ...] [--runs id1,id2] [--baseline-run <run_id>] [--out-dir <dir>]
+python -m cloudcast compare-models --site <site_id> [--days 1|7] [--run <run_id> ...] [--runs id1,id2] [--baseline-run <run_id>] [--out-dir <dir>]
 python -m cloudcast compare-runs --site <site_id> --run-a <run_id> --run-b <run_id> [--split test] [--target cloud_cover] [--horizon-min 3] [--block-days 7] [--resamples 1000] [--seed 0] [--alpha 0.05] [--out-dir <dir>]
 python -m cloudcast validate-observations --site <site_id> --run <run_id> [--source station] [--target cloud_cover]
 python -m cloudcast benchmark --site <site_id> --config configs/gru_baseline.yaml --device auto [--steps 5] [--batch-size N]
 ```
 
-`evaluate` without `--run` builds the shared baseline report at the default horizons. With `--run` it compares that run against matching baselines. `compare-models` aggregates seeds and models; `compare-runs` performs a paired 7-day block bootstrap of the MAE difference.
+`evaluate` without `--run` builds the shared baseline report at the default horizons. With `--run` it compares that run against matching baselines. `compare-models` aggregates seeds and models; all selected runs must share the same data snapshot, split, source and horizon policy, so on a site with mixed 1–24 h and 1–168 h runs (or runs trained before a data refresh) select a compatible subset with `--run`/`--runs`. `--days 1` or `--days 7` does that automatically: it picks every run with a 24 h or 168 h maximum horizon on the newest data snapshot. `compare-runs` performs a paired 7-day block bootstrap of the MAE difference.
 
 ### Packaging and inference
 
@@ -302,6 +306,9 @@ The default `pytest` run excludes `needs_run` tests. Those tests perform real ON
 | `configs/lgbm_*.yaml` | LightGBM point, L2, all-target, search, calibrated, quantile, classification, and NWP runs |
 | `configs/gru_*.yaml`, `lstm_baseline.yaml`, `tcn_baseline.yaml`, `transformer_baseline.yaml` | Sequence-model settings |
 | `configs/tcn_7day.yaml` | TCN with `horizons_h: "1..168"` and a derived 336 h purge gap |
+| `configs/dlinear_7day.yaml` | DLinear with a 168 h input window, `horizons_h: "1..168"`, and a derived 336 h purge gap |
+| `configs/lstm_7day.yaml`, `configs/gru_7day.yaml` | LSTM / GRU with a 48 h input window, `horizons_h: "1..168"`, and a derived 336 h purge gap |
+| `configs/lgbm_7day.yaml` | LightGBM per-horizon models with `horizons_h: "1..168"` and a derived 336 h purge gap |
 
 ### Site config fields
 
@@ -332,7 +339,7 @@ The default `pytest` run excludes `needs_run` tests. Those tests perform real ON
 
 - **Top level:** `bundle.json` with site metadata, targets, horizons, training range, model details, library versions, and a SHA-256 for every file; `model_card.md`; `config.yaml`; `metrics.json`.
 - **Tabular runs:** one native sub-bundle per target and horizon, for example `cloud_cover/h_01/`, with `bundle.json`, `scaler.json`, and the LightGBM native text file or Ridge JSON. No pickle.
-- **Sequence runs:** `sequence/weights.safetensors`, `sequence/scaler.json`, `sequence/bundle.json`, and `sequence/model.onnx`. The ONNX graph is parity-checked against PyTorch at export.
+- **Sequence runs:** `sequence/weights.safetensors`, `sequence/scaler.json`, `sequence/bundle.json`, `sequence/model.onnx`, and (for newly trained bundles) `sequence/target_scaler.json` with the train-only target-time feature scaler. The ONNX graph is parity-checked against PyTorch at export; legacy bundles without `target_scaler.json` keep raw target features.
 
 Load-time checks verify the bundle's site id and coordinates, recompute every file's SHA-256, and warn when installed library versions differ from the export record. Missing models fail with a clear message telling the operator to train first. Sequence prediction runs through ONNX Runtime on CPU without importing PyTorch; legacy pre-ONNX bundles can still load PyTorch weights as a fallback.
 
@@ -354,7 +361,7 @@ python -m streamlit run src/cloudcast/gui_app.py
 - **Refresh before predicting** calls the existing `run_prediction(..., refresh=True)`. Raw files stay immutable: the newest tail is downloaded under a new date-tagged filename, the interim table is rebuilt, and climate files are written as immutable snapshots when the bundle uses climate features.
 - **Issue time and warnings** show the actual issue time, warn when the archive is behind the current time, and display forecast and download warnings.
 - **Site timezone** is used for every displayed timestamp, either the configured IANA zone or a fixed longitude offset for `timezone: auto`. Output files remain UTC.
-- **Per-day view** groups rows by site-local calendar date and renders one table and one line chart per day. Partial first and last days are labelled, for example `partial day (N/24 h)`.
+- **Per-day view** groups rows by site-local calendar date and renders one table and one line chart per day. Partial first and last days are labelled, for example `partial day (N/24 h)`. Charts label every hour on the x-axis with a dotted vertical grid line at each hour, matching dotted horizontal grid lines, and an axis tooltip for easier reading.
 - **Horizon support** shows the bundle's available horizons. A bundle that cannot cover 168 h gets a clear warning and is never extrapolated.
 - **Downloads** offer the forecast CSV, JSON, and Markdown files.
 
@@ -366,7 +373,7 @@ Seven-day forecasts use a direct 1–168 h model, not recursive roll-forward. Th
 horizons_h: "1..168"
 ```
 
-`configs/tcn_7day.yaml` uses a causal TCN with a 48 h input window and a 168 h output head. Its derived purge gap is `168 + 168 = 336 h`, so its splits and metrics differ from the default 1–24 h runs; compare it only with runs using the same horizon and purge policy.
+`configs/tcn_7day.yaml` uses a causal TCN with a 48 h input window and a 168 h output head. `configs/dlinear_7day.yaml` uses DLinear, which decomposes each 168 h input window into a moving-average trend and a seasonal residual (25 h centered window) and projects both components linearly to the 168 horizons through the shared horizon head. `configs/lstm_7day.yaml` and `configs/gru_7day.yaml` use the baseline LSTM/GRU encoder with a 48 h input window and a 168 h output head. `configs/lgbm_7day.yaml` fits one LightGBM model per horizon (168 models for one target) using the same tabular features as the baseline. All 7-day configs have a derived purge gap of `168 + 168 = 336 h`, so their splits and metrics differ from the default 1–24 h runs; compare them only with runs using the same horizon and purge policy.
 
 Long-horizon evaluation keeps the shared `experiments/<site_id>/baselines/metrics.json` at its default 1–24 h horizons. When a run uses another policy, `evaluate --run` and `compare-models` compute matching baselines in memory without overwriting the shared report. `diurnal_persistence` is defined only for horizons up to 24 h, so it appears only on that subset of a long-horizon comparison.
 

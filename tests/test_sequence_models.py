@@ -36,6 +36,13 @@ SMALL_PARAMS = {
         "horizon_embedding": 2,
         "dropout": 0.0,
     },
+    "dlinear": {
+        "hidden_size": 8,
+        "moving_avg": 3,
+        "head_hidden": 8,
+        "horizon_embedding": 2,
+        "dropout": 0.0,
+    },
 }
 
 
@@ -69,6 +76,22 @@ def test_model_builder_validates_arguments_before_importing_torch() -> None:
         build_sequence_model("gru", **{**kwargs, "num_targets": 0})
     with pytest.raises(SequenceError, match="target_feature_dim"):
         build_sequence_model("gru", **{**kwargs, "target_feature_dim": -1})
+    with pytest.raises(SequenceError, match="dlinear requires a positive window_h"):
+        build_sequence_model("dlinear", **kwargs)
+
+
+def test_dlinear_rejects_bad_moving_average() -> None:
+    kwargs = {
+        "input_channels": 3,
+        "num_targets": 1,
+        "horizons": (1, 3),
+        "target_feature_dim": 2,
+        "window_h": 8,
+    }
+    with pytest.raises(ValueError, match="moving_avg must be odd"):
+        build_sequence_model("dlinear", params={"moving_avg": 4}, **kwargs)
+    with pytest.raises(ValueError, match="moving_avg must be >= 1"):
+        build_sequence_model("dlinear", params={"moving_avg": 0}, **kwargs)
 
 
 def test_model_builder_validates_quantile_levels_before_importing_torch(monkeypatch) -> None:
@@ -102,6 +125,7 @@ def test_each_architecture_forward_backward_shapes(model_kind: str) -> None:
         target_feature_dim=2,
         params=SMALL_PARAMS[model_kind],
         output_mode="sigmoid",
+        window_h=8,
     )
     x = torch.randn(4, 8, 3)
     target_features = torch.randn(4, 3, 2)

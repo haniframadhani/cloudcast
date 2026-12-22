@@ -129,6 +129,58 @@ def _model_classes() -> tuple[Any, ...]:
                 h = block(h)
             return h[:, :, -1]
 
+    class DLinearEncoder(nn.Module):
+        """Trend/seasonal decomposition with linear projections (DLinear-style).
+
+        Each channel window ``x`` (batch, window, channels) is decomposed with a
+        centered moving average matrix (edge-replicated, built once as a buffer)
+        into a trend and a seasonal residual. Both flattened components are
+        projected linearly to a shared context vector that the common
+        multi-horizon head consumes with target-time features. Every operation
+        is MatMul/Reshape in eval mode, so ONNX export stays trivial.
+        """
+
+        def __init__(
+            self,
+            input_channels: int,
+            window_h: int,
+            hidden_size: int,
+            moving_avg: int,
+            dropout: float,
+        ):
+            super().__init__()
+            if window_h < 1:
+                raise SequenceError(f"window_h must be >= 1, got {window_h}")
+            if moving_avg < 1 or moving_avg % 2 == 0:
+                raise SequenceError(f"moving_avg must be a positive odd integer, got {moving_avg}")
+            self.window_h = int(window_h)
+            self.input_channels = int(input_channels)
+            half = (int(moving_avg) - 1) // 2
+            matrix = torch.zeros(self.window_h, self.window_h, dtype=torch.float32)
+            for row in range(self.window_h):
+                for offset in range(int(moving_avg)):
+                    column = min(max(row - half + offset, 0), self.window_h - 1)
+                    matrix[row, column] += 1.0
+                matrix[row] /= matrix[row].sum()
+            self.register_buffer("moving_average", matrix)
+            flattened = self.window_h * self.input_channels
+            self.trend_proj = nn.Linear(flattened, int(hidden_size))
+            self.seasonal_proj = nn.Linear(flattened, int(hidden_size))
+            self.dropout = nn.Dropout(dropout)
+
+        def forward(self, x):  # x: (batch, window, channels)
+            if x.shape[1] != self.window_h:
+                raise SequenceError(
+                    f"dlinear expects a window of {self.window_h} h, got {x.shape[1]}"
+                )
+            trend = self.moving_average.unsqueeze(0) @ x
+            seasonal = x - trend
+            batch = x.shape[0]
+            flat_trend = trend.reshape(batch, self.window_h * self.input_channels)
+            flat_seasonal = seasonal.reshape(batch, self.window_h * self.input_channels)
+            context = self.trend_proj(flat_trend) + self.seasonal_proj(flat_seasonal)
+            return self.dropout(context)
+
     class SequenceForecaster(nn.Module):
         def __init__(
             self,
@@ -141,6 +193,7 @@ def _model_classes() -> tuple[Any, ...]:
             output_mode: str,
             quantile_levels: Sequence[float] = (),
             target_ranges: Sequence[Sequence[float]] | None = None,
+            window_h: int | None = None,
         ):
             super().__init__()
             if output_mode not in OUTPUT_MODES:
@@ -153,6 +206,7 @@ def _model_classes() -> tuple[Any, ...]:
             self.horizons = tuple(int(h) for h in horizons)
             self.target_feature_dim = int(target_feature_dim)
             self.output_mode = output_mode
+            self.window_h = None if window_h is None else int(window_h)
             self.quantile_levels = tuple(float(level) for level in quantile_levels)
             self.num_quantiles = len(self.quantile_levels) if self.quantile_levels else 1
             self.arch_params = dict(params)
@@ -195,6 +249,17 @@ def _model_classes() -> tuple[Any, ...]:
                     num_layers=int(params["num_layers"]),
                 )
                 context_dim = d_model
+            elif model_kind == "dlinear":
+                if self.window_h is None or self.window_h < 1:
+                    raise SequenceError("dlinear requires a positive window_h")
+                self.encoder = DLinearEncoder(
+                    self.input_channels,
+                    self.window_h,
+                    int(params["hidden_size"]),
+                    int(params["moving_avg"]),
+                    dropout,
+                )
+                context_dim = int(params["hidden_size"])
             else:  # pragma: no cover - guarded by resolve_architecture_params
                 raise SequenceError(f"unknown model kind {model_kind!r}")
 
@@ -244,6 +309,8 @@ def _model_classes() -> tuple[Any, ...]:
                 _, (hidden, _) = self.encoder(x)
                 return hidden[-1]
             if self.model_kind == "tcn":
+                return self.encoder(x)
+            if self.model_kind == "dlinear":
                 return self.encoder(x)
             projected = self.input_proj(x)
             pe = self._positional_encoding(
@@ -360,6 +427,7 @@ def build_sequence_model(
     output_mode: str = "sigmoid",
     quantile_levels: Sequence[float] | None = None,
     target_ranges: Sequence[Sequence[float]] | None = None,
+    window_h: int | None = None,
 ) -> Any:
     """Build one sequence forecaster from a validated config."""
     resolved = resolve_architecture_params(model_kind, params)
@@ -369,6 +437,8 @@ def build_sequence_model(
         raise SequenceError("input_channels and num_targets must be >= 1")
     if target_feature_dim < 0:
         raise SequenceError("target_feature_dim must be >= 0")
+    if model_kind == "dlinear" and (window_h is None or int(window_h) < 1):
+        raise SequenceError("dlinear requires a positive window_h")
     levels = _validate_quantile_levels(quantile_levels)
     ranges = _validate_target_ranges(num_targets, target_ranges)
     (cls,) = _model_classes()
@@ -382,6 +452,7 @@ def build_sequence_model(
         output_mode=output_mode,
         quantile_levels=levels,
         target_ranges=ranges,
+        window_h=window_h,
     )
 
 

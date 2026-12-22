@@ -25,6 +25,10 @@ from tests.helpers import write_yaml
         ("lstm_baseline.yaml", "lstm"),
         ("tcn_baseline.yaml", "tcn"),
         ("transformer_baseline.yaml", "transformer"),
+        ("tcn_7day.yaml", "tcn"),
+        ("dlinear_7day.yaml", "dlinear"),
+        ("lstm_7day.yaml", "lstm"),
+        ("gru_7day.yaml", "gru"),
     ],
 )
 def test_shipped_sequence_configs_load(name: str, model: str) -> None:

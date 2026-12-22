@@ -20,6 +20,7 @@ from typing import Any
 def render_forecast(st: Any, payload: dict[str, Any], site: Any) -> None:
     """Render one prediction payload in a Streamlit-like module ``st``."""
     from cloudcast.gui import (
+        forecast_chart_spec,
         format_site_timestamp,
         group_forecast_by_local_day,
         issue_time_lag_warning,
@@ -89,11 +90,9 @@ def render_forecast(st: Any, payload: dict[str, Any], site: Any) -> None:
             width="stretch",
             alt=f"Forecast table for {day.label} in site local time",
         )
-        st.line_chart(
-            day.chart,
+        st.echarts_chart(
+            forecast_chart_spec(day),
             width="stretch",
-            x_label="Site local time",
-            y_label="Forecast (%)",
             alt=f"Forecast values by site local time for {day.label}",
         )
 

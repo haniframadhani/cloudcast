@@ -117,6 +117,7 @@ def _benchmark_one_device(
         target_feature_dim=target_feature_dim,
         params=params,
         output_mode=output_mode,
+        window_h=int(window_h),
     )
     model.to(device=device)
     model.train()

@@ -95,6 +95,45 @@ def _split_identity(metrics: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _max_horizon(metrics: dict[str, Any]) -> int:
+    horizons = metrics.get("horizons_h") or []
+    return max((int(h) for h in horizons), default=0)
+
+
+def _split_end(metrics: dict[str, Any], split_name: str = "test") -> str:
+    value = (metrics.get("splits") or {}).get(split_name)
+    if not isinstance(value, str) or ".." not in value:
+        return ""
+    return value.rsplit("..", 1)[-1].strip()
+
+
+def _select_days_runs(
+    runs: list[tuple[str, dict[str, Any]]],
+    days: int,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Pick every run with the requested horizon on the newest data snapshot."""
+    expected = int(days) * 24
+    matching = [(run_id, metrics) for run_id, metrics in runs if _max_horizon(metrics) == expected]
+    if not matching:
+        available = sorted({_max_horizon(metrics) for _, metrics in runs})
+        raise ComparisonError(
+            f"no runs with a {days}-day horizon ({expected} h) found; "
+            f"available maximum horizons: {available}"
+        )
+    groups: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+    for run_id, metrics in matching:
+        key = json.dumps(_split_identity(metrics), sort_keys=True, default=str)
+        groups[key].append((run_id, metrics))
+
+    def recency(group: list[tuple[str, dict[str, Any]]]) -> tuple[str, int, str]:
+        test_end = _split_end(group[0][1])
+        latest_run = max(run_id for run_id, _ in group)
+        return (test_end, len(group), latest_run)
+
+    chosen = max(groups.values(), key=recency)
+    return sorted(chosen, key=lambda item: item[0])
+
+
 def _validate_compatible(runs: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
     first_id, first = runs[0]
     identity = _split_identity(first)
@@ -103,7 +142,10 @@ def _validate_compatible(runs: list[tuple[str, dict[str, Any]]]) -> dict[str, An
         for key in ("splits", "horizons_h", "source", "purge_gap_h"):
             if other[key] != identity[key]:
                 raise ComparisonError(
-                    f"runs are not comparable: {run_id!r} has different {key} than {first_id!r}"
+                    f"runs are not comparable: {run_id!r} has a different {key} "
+                    f"({other[key]!r}) than {first_id!r} ({identity[key]!r}). "
+                    "Select runs with the same data snapshot, split and horizon policy "
+                    "using --run/--runs."
                 )
     return identity
 
@@ -446,13 +488,20 @@ def render_markdown(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _find_baseline_run_from_disk(base: Path, site_id: str) -> tuple[str, dict[str, Any]] | None:
-    """Earliest LightGBM run on disk (the Phase 4 baseline) unless overridden."""
+def _find_baseline_run_from_disk(
+    base: Path,
+    site_id: str,
+    identity: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Earliest LightGBM run on disk matching the selected split policy."""
     candidates: list[tuple[str, dict[str, Any]]] = []
     for run_id in _discover_run_ids(base, site_id):
         metrics = _load_json(_site_runs_dir(base, site_id) / run_id / "metrics.json")
-        if metrics.get("model") == "lightgbm":
-            candidates.append((run_id, metrics))
+        if metrics.get("model") != "lightgbm":
+            continue
+        if identity is not None and _split_identity(metrics) != identity:
+            continue
+        candidates.append((run_id, metrics))
     if not candidates:
         return None
     return sorted(candidates, key=lambda item: item[0])[0]
@@ -462,13 +511,26 @@ def compare_models(
     site_id: str,
     *,
     run_ids: list[str] | None = None,
+    days: int | None = None,
     baseline_run: str | None = None,
     root: Path | None = None,
     out_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Read runs, build the multi-seed comparison and write JSON + Markdown."""
+    """Read runs, build the multi-seed comparison and write JSON + Markdown.
+
+    ``days`` selects every run whose maximum horizon is ``days * 24`` hours on
+    the newest data snapshot, so mixed 1-24 h/1-168 h sites and runs trained
+    before a data refresh do not need manual run-id selection.
+    """
+    if days is not None:
+        if run_ids is not None:
+            raise ComparisonError("--days cannot be combined with --run/--runs")
+        if int(days) < 1:
+            raise ComparisonError(f"--days must be >= 1, got {days}")
     base = Path(root) if root is not None else project_root()
     runs = _load_runs(base, site_id, run_ids)
+    if days is not None:
+        runs = _select_days_runs(runs, int(days))
     baseline_path = _site_runs_dir(base, site_id) / "baselines" / "metrics.json"
     if not baseline_path.is_file():
         raise ComparisonError(
@@ -495,11 +557,15 @@ def compare_models(
             raise ComparisonError(f"baseline run {baseline_run!r} not found: {path}")
         baseline_tuple = (baseline_run, _load_json(path))
     else:
-        selected = [(rid, m) for rid, m in runs if m.get("model") == "lightgbm"]
+        selected = [
+            (rid, m)
+            for rid, m in runs
+            if m.get("model") == "lightgbm" and _split_identity(m) == identity
+        ]
         if selected:
             baseline_tuple = sorted(selected, key=lambda item: item[0])[0]
         else:
-            baseline_tuple = _find_baseline_run_from_disk(base, site_id)
+            baseline_tuple = _find_baseline_run_from_disk(base, site_id, identity=identity)
     payload = build_model_comparison(
         site_id,
         runs,

@@ -304,3 +304,50 @@ def test_tcn_7day_config_extends_purge_gap_to_336_hours() -> None:
     assert model.horizons_h[0] == 1 and model.horizons_h[-1] == 168
     features = replace(load_features(project_root()), horizons_h=model.horizons_h)
     assert features.purge_gap_h == 336
+
+
+def test_dlinear_7day_config_uses_full_week_window_and_336_hour_purge_gap() -> None:
+    from dataclasses import replace
+
+    model = load_deep_model_config(Path("configs/dlinear_7day.yaml"), project_root())
+    assert model.model == "dlinear"
+    assert model.name == "dlinear_7day"
+    assert model.window_h == 168
+    assert model.horizons_h is not None
+    assert len(model.horizons_h) == 168
+    assert model.params["moving_avg"] == 25
+    assert model.params["hidden_size"] == 48
+    features = replace(load_features(project_root()), horizons_h=model.horizons_h)
+    assert features.purge_gap_h == 336
+
+
+@pytest.mark.parametrize(
+    ("name", "model"),
+    [("lstm_7day.yaml", "lstm"), ("gru_7day.yaml", "gru")],
+)
+def test_rnn_7day_configs_use_baseline_window_and_336_hour_purge_gap(name: str, model: str) -> None:
+    from dataclasses import replace
+
+    config = load_deep_model_config(Path("configs") / name, project_root())
+    assert config.model == model
+    assert config.name == f"{model}_7day"
+    assert config.window_h == 48
+    assert config.horizons_h is not None
+    assert len(config.horizons_h) == 168
+    assert config.horizons_h[0] == 1 and config.horizons_h[-1] == 168
+    features = replace(load_features(project_root()), horizons_h=config.horizons_h)
+    assert features.purge_gap_h == 336
+
+
+def test_lgbm_7day_config_uses_per_horizon_models_and_336_hour_purge_gap() -> None:
+    from dataclasses import replace
+
+    model = load_model_config(Path("configs/lgbm_7day.yaml"), project_root())
+    assert model.model == "lightgbm"
+    assert model.name == "lgbm_7day"
+    assert model.multi_horizon == "per_horizon"
+    assert model.horizons_h is not None
+    assert len(model.horizons_h) == 168
+    assert model.horizons_h[0] == 1 and model.horizons_h[-1] == 168
+    features = replace(load_features(project_root()), horizons_h=model.horizons_h)
+    assert features.purge_gap_h == 336

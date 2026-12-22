@@ -22,6 +22,13 @@ def test_defaults_fill_for_every_architecture(model: str) -> None:
         assert params["num_levels"] == 4
     if model == "transformer":
         assert params["d_model"] % params["nhead"] == 0
+    if model == "dlinear":
+        assert params["hidden_size"] == 64
+        assert params["moving_avg"] == 25
+
+
+def test_dlinear_is_a_sequence_model() -> None:
+    assert "dlinear" in SEQUENCE_MODELS
 
 
 def test_explicit_params_override_defaults_and_validate() -> None:
@@ -40,6 +47,8 @@ def test_explicit_params_override_defaults_and_validate() -> None:
         ("gru", {"dropout": 1.0}, "dropout must be in"),
         ("gru", {"dropout": -0.1}, "dropout must be in"),
         ("transformer", {"d_model": 10, "nhead": 4}, "divisible by nhead"),
+        ("dlinear", {"moving_avg": 0}, "moving_avg must be >= 1"),
+        ("dlinear", {"moving_avg": 24}, "moving_avg must be odd"),
     ],
 )
 def test_invalid_architecture_params_rejected(model: str, params: dict, message: str) -> None:

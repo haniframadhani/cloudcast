@@ -585,6 +585,8 @@ def test_export_sequence_onnx_parity_and_torch_free_load(repo: Path, monkeypatch
         target_names=("cloud_cover",),
         horizons=(1, 3),
         scaler=scaler,
+        target_ranges={},
+        target_feature_scaler=WindowScaler(("target_hour_sin",), (0.0,), (2.0,), (4.0,)),
         site=site,
         metadata={"run_id": "run_seq"},
         model=model,
@@ -617,7 +619,7 @@ def test_export_sequence_onnx_parity_and_torch_free_load(repo: Path, monkeypatch
     )
 
     windows = np.arange(24, dtype=np.float32).reshape(2, 4, 3)[:, :, :2]
-    tf = np.zeros((2, 2, 1), dtype=np.float32)
+    tf = np.array([[[6.0], [2.0]], [[10.0], [-2.0]]], dtype=np.float32)
     expected = bundle.predict(windows, tf)
 
     # Simulate discarding the in-memory model and deny any PyTorch load path.
@@ -637,6 +639,9 @@ def test_export_sequence_onnx_parity_and_torch_free_load(repo: Path, monkeypatch
     assert loaded.backend == "onnx"
     assert loaded.model is None
     assert loaded.onnx_file == "model.onnx"
+    assert loaded.target_feature_scaler == WindowScaler(
+        ("target_hour_sin",), (0.0,), (2.0,), (4.0,)
+    )
     actual = loaded.predict(windows, tf)
     np.testing.assert_allclose(actual, expected, atol=1e-3, rtol=1e-3)
     assert torch  # imported above only by the test, not by the loader

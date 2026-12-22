@@ -193,6 +193,9 @@ def _fingerprint(ctx: SequenceContext, data: SequenceData, seed: int) -> str:
         "splits": ctx.split.boundaries(),
         "seed": int(seed),
     }
+    target_feature_scaler = getattr(data, "target_feature_scaler", None)
+    if target_feature_scaler is not None:
+        payload["target_feature_scaler"] = target_feature_scaler.payload()
     if ctx.model.quantiles:
         payload["quantiles"] = list(ctx.model.quantiles)
     auxiliary = tuple(getattr(ctx.model, "auxiliary_targets", ()) or ())
@@ -851,6 +854,7 @@ def run_sequence_training(
         output_mode=config.output,
         quantile_levels=config.quantiles or None,
         target_ranges=target_ranges,
+        window_h=int(data.window_h),
     )
     parameter_count = count_parameters(model)
     model.to(device=resolved_device)
@@ -1116,6 +1120,7 @@ def run_sequence_training(
         horizons=data.horizons,
         scaler=data.scaler,
         target_ranges=data.target_ranges,
+        target_feature_scaler=data.target_feature_scaler,
         site={
             "site_id": ctx.site.site_id,
             "latitude": ctx.site.latitude,

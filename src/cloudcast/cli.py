@@ -597,6 +597,14 @@ def compare_models_command(
         str | None,
         typer.Option("--runs", help="Comma-separated run ids to include."),
     ] = None,
+    days: Annotated[
+        int | None,
+        typer.Option(
+            "--days",
+            help="Compare every run for a 1-day (24 h) or 7-day (168 h) horizon "
+            "on the newest data snapshot.",
+        ),
+    ] = None,
     baseline_run: Annotated[
         str | None,
         typer.Option("--baseline-run", help="Run id to use as the baseline (default: LightGBM)."),
@@ -615,6 +623,7 @@ def compare_models_command(
         payload = build_model_comparison_report(
             site,
             run_ids=selected or None,
+            days=days,
             baseline_run=baseline_run,
             root=root,
             out_dir=out_dir,

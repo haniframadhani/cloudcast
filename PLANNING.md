@@ -27,7 +27,7 @@ Success = a model that **beats persistence and climatology by a meaningful margi
 ### DECISIONs needing your input (defaults in bold)
 1. **Forecast type:** (a) *Autoregressive from past observations only* — uses history up to `t0` to predict `t0+h` (simple, fully supported by this data) vs (b) *Post-processing of NWP forecasts* — needs archived forecasts per lead time (Open-Meteo Historical Forecast / Previous Runs APIs). **Start with (a)**, evaluate (b) later.
 2. **Primary data source for the long history:** **`era5`** (consistent, long record) vs `archive_best_match` (blend of models; changes over time → non-stationary).
-3. **Horizon & resolution:** **hourly, 1–24 h default; 7-day (1–168 h) for the Streamlit GUI selected 2026-12-21 (T8.6).** The human chose to train/export a dedicated 1–168 h model (option a: `configs/tcn_7day.yaml`, `horizons_h: "1..168"`), not a recursive roll-forward. This changes the derived split purge gap to `max horizon + max lag = 168 + 168 = 336 h` for those runs only; the human-run 7-day train/evaluate/export completed on 2026-12-21 (TCN `20261221T011007Z_106fd7b`).
+3. **Horizon & resolution:** **hourly, 1–24 h default; 7-day (1–168 h) for the Streamlit GUI selected 2026-12-21 (T8.6).** The human chose to train/export a dedicated 1–168 h model (option a: `configs/tcn_7day.yaml`, `horizons_h: "1..168"`), not a recursive roll-forward. This changes the derived split purge gap to `max horizon + max lag = 168 + 168 = 336 h` for those runs only; the human-run 7-day train/evaluate/export completed on 2026-12-21 (TCN `20261221T011007Z_106fd7b`). Additional 7-day configs: DLinear, LSTM, GRU and LightGBM (`configs/*_7day.yaml`).
 4. **Target definition:** raw % vs oktas/classes. **Raw %, with class metrics derived.**
 5. ~~Locations~~ **Resolved: one trained model per location.** The first site is whichever `configs/sites/<site_id>.yaml` you train; site facts come only from that file. No shared multi-site model; other places are handled by retraining on their own data (see §6b).
 6. ~~Hardware / OS~~ **Resolved: CPU always works; AMD GPU (ROCm, Linux) optional for PyTorch models. Training and inference must run on any OS (Linux, Windows, macOS).** Developer machine is Linux.
@@ -57,7 +57,7 @@ Expected full-history size: ~86 years × 8,760 h ≈ 750k rows per site for ERA5
 | 1 | Ridge / ElasticNet on lag features (scikit-learn) | Linear reference |
 | 2 | **LightGBM**, direct multi-horizon (horizon as a feature, or one model per horizon) | Main model; fast on CPU |
 | 3 | Small **GRU** (1–2 layers, 64–128 units) and **TCN**, PyTorch CPU build | Sequence deep learning |
-| 4 | Small Transformer or N-HiTS-style MLP (optional, kept small) | Long-context comparison |
+| 4 | Small Transformer or DLinear (trend/seasonal decomposition + linear projection; optional, kept small) | Long-context comparison |
 | 5 | Probabilistic outputs: LightGBM quantile objective; NN with pinball loss | Uncertainty |
 
 Hardware notes: `device: auto|cpu|gpu` in config (ROCm PyTorch exposes AMD GPUs through the `torch.cuda` API). LightGBM stays on CPU. PyTorch models use the AMD GPU if ROCm is installed and supports the card, else CPU. Input windows <= 168 h, models under ~1M parameters, early stopping. Expected cost: LightGBM in minutes; GRU/TCN tens of minutes on CPU, faster on GPU. Large TFT/foundation models are out of scope.

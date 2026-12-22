@@ -188,7 +188,7 @@ def horizon_support_message(horizons: tuple[int, ...] | list[int] | None) -> str
         return (
             f"The selected bundle predicts available horizons {format_horizons(horizons)} "
             f"(up to {highest} h). A 7-day forecast needs a 1-168 h model trained and exported "
-            "for this site (e.g. `configs/tcn_7day.yaml`); only the bundle's available "
+            "for this site (e.g. `configs/*_7day.yaml`); only the bundle's available "
             "horizons are shown until then."
         )
     return None
@@ -201,6 +201,62 @@ def display_forecast_table(frame: pd.DataFrame, site: SiteConfig) -> pd.DataFram
         if column in out.columns:
             out[column] = [format_site_timestamp(value, site) for value in out[column]]
     return out
+
+
+def forecast_chart_spec(day: ForecastDay) -> dict[str, Any]:
+    """Build the ECharts option for one daily forecast chart.
+
+    The category x-axis has one labelled category per hour (``HH:MM``, site
+    local time) and ``interval = 0`` on the axis labels, ticks and split lines
+    so every hour gets a visible label and a full-height dotted grid line,
+    matching the dotted horizontal grid lines.
+    """
+    source = day.chart.reset_index()
+    source["hour"] = pd.to_datetime(source["target_time"]).dt.strftime("%H:%M")
+    series = [
+        {
+            "type": "line",
+            "name": str(column),
+            "encode": {"x": "hour", "y": str(column)},
+        }
+        for column in day.chart.columns
+    ]
+    grid_line = {
+        "type": "dotted",
+        "width": 1,
+        "color": "#8c8c8c",
+        "opacity": 0.85,
+    }
+    return {
+        "tooltip": {"trigger": "axis"},
+        "legend": {"show": len(series) > 1},
+        "dataset": {"source": source},
+        "xAxis": {
+            "type": "category",
+            "name": "Site local time",
+            "axisLabel": {
+                "show": True,
+                "interval": 0,
+                "hideOverlap": False,
+            },
+            "axisTick": {
+                "show": True,
+                "interval": 0,
+                "alignWithLabel": True,
+            },
+            "splitLine": {
+                "show": True,
+                "interval": 0,
+                "lineStyle": grid_line,
+            },
+        },
+        "yAxis": {
+            "type": "value",
+            "name": "Forecast (%)",
+            "splitLine": {"show": True, "lineStyle": grid_line},
+        },
+        "series": series,
+    }
 
 
 def group_forecast_by_local_day(frame: pd.DataFrame, site: SiteConfig) -> list[ForecastDay]:

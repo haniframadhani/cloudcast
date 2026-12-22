@@ -31,7 +31,7 @@ inference = [
     "safetensors>=0.4",
 ]
 # Local Streamlit inference GUI (T8.5): optional, local browser app only.
-gui = ["streamlit>=1.57"]
+gui = ["streamlit>=1.65"]
 # Open-Meteo downloader (cloudcast download).
 download = [
     "openmeteo-requests>=1.3",

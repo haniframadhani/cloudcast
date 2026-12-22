@@ -104,6 +104,7 @@ class OnnxSequenceRuntime:
         horizons: Sequence[int],
         quantile_levels: Sequence[float] = (),
         target_ranges: dict[str, Sequence[float]] | None = None,
+        target_feature_scaler: WindowScaler | None = None,
     ) -> None:
         self.session = session
         self.scaler = scaler
@@ -114,8 +115,16 @@ class OnnxSequenceRuntime:
         self.horizons = tuple(int(h) for h in horizons)
         self.quantile_levels = tuple(float(level) for level in quantile_levels)
         self.target_ranges = _ordered_ranges(self.target_names, target_ranges)
+        self.target_feature_scaler = target_feature_scaler
         if len(self.channel_names) != len(self.scaler.channel_names):
             raise SequenceOnnxError("scaler channel count does not match bundle channels")
+        if (
+            self.target_feature_scaler is not None
+            and self.target_feature_scaler.channel_names != self.target_feature_names
+        ):
+            raise SequenceOnnxError(
+                "target-feature scaler order does not match target feature names"
+            )
         self._x_input, self._tf_input = self._resolve_inputs(session)
         outputs = session.get_outputs()
         if not outputs:
@@ -166,6 +175,11 @@ class OnnxSequenceRuntime:
         normalized = np.ascontiguousarray(
             normalized.reshape(batch, window_h, channels), dtype=np.float32
         )
+        if self.target_feature_scaler is not None:
+            scaled_tf = self.target_feature_scaler.transform(
+                tf.reshape(-1, len(self.target_feature_names))
+            ).reshape(tf.shape)
+            tf = np.ascontiguousarray(scaled_tf, dtype=np.float32)
         result = self.session.run(
             [self._output_name],
             {
@@ -202,6 +216,7 @@ def load_onnx_runtime(
     horizons: Sequence[int],
     quantile_levels: Sequence[float] = (),
     target_ranges: dict[str, Sequence[float]] | None = None,
+    target_feature_scaler: WindowScaler | None = None,
 ) -> OnnxSequenceRuntime:
     """Create an ONNX Runtime CPU session for an exported ``model.onnx``."""
     path = Path(path)
@@ -222,6 +237,7 @@ def load_onnx_runtime(
         horizons=horizons,
         quantile_levels=quantile_levels,
         target_ranges=target_ranges,
+        target_feature_scaler=target_feature_scaler,
     )
 
 
@@ -347,6 +363,7 @@ def export_sequence_onnx(
         horizons=bundle.horizons,
         quantile_levels=bundle.quantile_levels,
         target_ranges=bundle.target_ranges,
+        target_feature_scaler=bundle.target_feature_scaler,
     )
     actual = runtime.predict(windows, target_features)
     max_error = (

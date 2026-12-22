@@ -126,6 +126,12 @@ validation-only recalibration is the remaining Phase 6 open item.
   `predict` wrote 168 rows for issue time `2026-12-21T15:00:00Z`. Not promoted:
   `latest.json` remains on LightGBM `20261220T044904Z_106fd7b` (validation MAE
   11.0673).
+- Additional 7-day algorithms: DLinear (`configs/dlinear_7day.yaml`), LSTM
+  (`configs/lstm_7day.yaml`), GRU (`configs/gru_7day.yaml`) and LightGBM
+  (`configs/lgbm_7day.yaml`) are implemented in configs/tests/docs with
+  `horizons_h: "1..168"` and the derived 336 h purge gap (DLinear uses a 168 h
+  window, LSTM/GRU 48 h, LightGBM one model per horizon). Human-run training,
+  evaluation and export are pending; no metrics are claimed yet.
 
 ## Plot index (from the human-run records)
 

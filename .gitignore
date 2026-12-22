@@ -39,3 +39,7 @@ LOCAL_ENVIRONMENT.md
 # OS noise
 .DS_Store
 Thumbs.db
+
+# Streamlit agent skills (environment-specific symlinks; install with `streamlit skills`)
+.agents/skills/developing-with-streamlit
+.claude/skills/developing-with-streamlit

@@ -362,6 +362,7 @@ class SequenceData:
     horizons: tuple[int, ...]
     window_h: int
     target_ranges: dict[str, tuple[float, float]] = field(default_factory=dict)
+    target_feature_scaler: WindowScaler | None = None
 
     def _padded_in_split(self, split_index: pd.Index) -> np.ndarray:
         mask = np.asarray(self.table_index.isin(as_utc(split_index)), dtype=bool)
@@ -461,9 +462,13 @@ def build_sequence_data(
 ) -> SequenceData:
     """Build normalised sequence channels, target features and labels.
 
-    The scaler is fitted on ``split.train`` only; validation and test values
-    never influence normalisation. ``target_ranges`` optionally records the
-    physical output range of each target (defaults to ``[0, 100]``).
+    Both the channel scaler and the target-time feature scaler are fitted on
+    ``split.train`` only; validation and test values never influence
+    normalisation. Standardising target-time calendar/solar features (notably
+    `target_terrestrial_radiation`, whose raw scale is hundreds of W/m²) keeps
+    the multi-horizon head's sigmoid logits well-scaled at initialisation.
+    ``target_ranges`` optionally records the physical output range of each
+    target (defaults to ``[0, 100]``).
     """
     index = as_utc(table.index)
     table = table.copy()
@@ -487,7 +492,17 @@ def build_sequence_data(
 
     scaler = fit_window_scaler(channel_frame, split.train)
     channels = scaler.transform(channel_frame.to_numpy(dtype=np.float32))
-    target_features = build_target_features(index, config, site, feature_groups=feature_groups)
+    raw_target_features = build_target_features(index, config, site, feature_groups=feature_groups)
+    target_feature_scaler: WindowScaler | None = None
+    if raw_target_features.shape[1] > 0:
+        target_feature_scaler = fit_window_scaler(raw_target_features, split.train)
+        target_features = pd.DataFrame(
+            target_feature_scaler.transform(raw_target_features.to_numpy(dtype=np.float32)),
+            index=raw_target_features.index,
+            columns=raw_target_features.columns,
+        )
+    else:
+        target_features = raw_target_features
     target_values = table[list(target_names)].to_numpy(dtype=np.float32)
     resolved_ranges: dict[str, tuple[float, float]] = {}
     for name in target_names:
@@ -512,5 +527,6 @@ def build_sequence_data(
         horizons=horizon_tuple,
         window_h=int(window_h),
         target_ranges=resolved_ranges,
+        target_feature_scaler=target_feature_scaler,
     )
     return dataset

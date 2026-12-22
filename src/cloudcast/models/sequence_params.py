@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-SEQUENCE_MODELS = ("gru", "lstm", "tcn", "transformer")
+SEQUENCE_MODELS = ("gru", "lstm", "tcn", "transformer", "dlinear")
 OUTPUT_MODES = ("sigmoid", "clip")
 LOSSES = ("l1", "huber", "mse", "pinball")
 
@@ -29,6 +29,7 @@ ARCH_PARAM_DEFAULTS: dict[str, dict[str, Any]] = {
         "num_layers": 2,
         "dim_feedforward": 96,
     },
+    "dlinear": {"hidden_size": 64, "moving_avg": 25},
 }
 _INT_PARAMS = {
     "hidden_size",
@@ -40,6 +41,7 @@ _INT_PARAMS = {
     "d_model",
     "nhead",
     "dim_feedforward",
+    "moving_avg",
 }
 _FLOAT_PARAMS = {"dropout"}
 
@@ -74,4 +76,6 @@ def resolve_architecture_params(model: str, params: Mapping[str, Any] | None) ->
             "transformer: d_model must be divisible by nhead "
             f"({resolved['d_model']} vs {resolved['nhead']})"
         )
+    if model == "dlinear" and resolved["moving_avg"] % 2 == 0:
+        raise ValueError(f"dlinear: params.moving_avg must be odd, got {resolved['moving_avg']}")
     return resolved

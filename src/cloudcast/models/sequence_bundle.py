@@ -1,6 +1,7 @@
 """Portable sequence-model bundle (TASKS.md T5.5a).
 
-Bundle directory contents: ``weights.safetensors``, ``scaler.json`` and
+Bundle directory contents: ``weights.safetensors``, ``scaler.json``, optional
+``target_scaler.json`` (train-only target-time feature scaling) and
 ``bundle.json`` (site metadata, targets, horizons, channel/target-feature order,
 architecture parameters, training range, library versions and a SHA-256 for
 every file). Loading verifies checksums and the optional site id, reads weights
@@ -29,6 +30,7 @@ from cloudcast.models.sequence_onnx import ONNX_FILE, load_onnx_runtime
 BUNDLE_VERSION = 1
 BUNDLE_FILE = "bundle.json"
 SCALER_FILE = "scaler.json"
+TARGET_SCALER_FILE = "target_scaler.json"
 WEIGHTS_FILE = "weights.safetensors"
 
 
@@ -59,6 +61,7 @@ class SequenceModelBundle:
     device: str = "cpu"
     quantile_levels: tuple[float, ...] = ()
     target_ranges: dict[str, tuple[float, float]] = field(default_factory=dict)
+    target_feature_scaler: WindowScaler | None = None
     onnx_file: str | None = None
     onnx_sha256: str | None = None
     backend: str = "torch"
@@ -78,11 +81,13 @@ class SequenceModelBundle:
         """Normalise raw windows and return predictions clipped per target range.
 
         ``windows_raw`` has shape ``(batch, window_h, channels)`` and
-        ``target_features`` ``(batch, horizons, target_feature_count)``; both are
-        converted with the train-fitted scaler (features are not scaled). Point
-        bundles return ``(batch, targets, horizons)``; quantile bundles return
+        ``target_features`` ``(batch, horizons, target_feature_count)``; raw
+        inputs are converted with the train-fitted channel and target-feature
+        scalers (legacy bundles without a target-feature scaler pass target
+        features through unchanged). Point bundles return
+        ``(batch, targets, horizons)``; quantile bundles return
         ``(batch, targets, horizons, num_quantiles)`` sorted ascending. Legacy
-        bundles without ``target_ranges`` clip to [0, 100].  ONNX bundles run
+        bundles without ``target_ranges`` clip to [0, 100]. ONNX bundles run
         through ``onnxruntime`` on CPU without importing PyTorch.
         """
         if self.backend == "onnx":
@@ -118,6 +123,13 @@ class SequenceModelBundle:
         flat = self.scaler.transform(raw.reshape(batch * window_h, channels))
         normalized = flat.reshape(batch, window_h, channels)
         x_tensor = torch.from_numpy(normalized).to(device=self.device)
+        if self.target_feature_scaler is not None:
+            if self.target_feature_scaler.channel_names != self.target_feature_names:
+                raise BundleError("target-feature scaler order does not match bundle metadata")
+            tf_scaled = self.target_feature_scaler.transform(
+                tf.reshape(-1, len(self.target_feature_names))
+            ).reshape(tf.shape)
+            tf = np.ascontiguousarray(tf_scaled, dtype=np.float32)
         tf_tensor = torch.from_numpy(np.ascontiguousarray(tf)).to(device=self.device)
         self.model.eval()
         with torch.no_grad():
@@ -148,6 +160,12 @@ class SequenceModelBundle:
             WEIGHTS_FILE: _sha256(weights_path),
             SCALER_FILE: _sha256(scaler_path),
         }
+        if self.target_feature_scaler is not None:
+            if self.target_feature_scaler.channel_names != self.target_feature_names:
+                raise BundleError("target-feature scaler order does not match bundle metadata")
+            target_scaler_path = path / TARGET_SCALER_FILE
+            self.target_feature_scaler.save(target_scaler_path)
+            files[TARGET_SCALER_FILE] = _sha256(target_scaler_path)
         target_ranges = {
             name: [float(bounds[0]), float(bounds[1])]
             for name, bounds in zip(self.target_names, self._ordered_target_ranges(), strict=False)
@@ -170,6 +188,8 @@ class SequenceModelBundle:
             "scaler_file": SCALER_FILE,
             "sha256": files,
         }
+        if self.target_feature_scaler is not None:
+            payload["target_scaler_file"] = TARGET_SCALER_FILE
         if self.onnx_file is not None:
             payload["onnx_file"] = self.onnx_file
         if self.onnx_sha256 is not None:
@@ -292,6 +312,20 @@ class SequenceModelBundle:
         if scaler.channel_names != channel_names:
             raise BundleError("scaler channel order does not match bundle.json")
         target_feature_names = tuple(str(name) for name in payload["target_feature_names"])
+        target_feature_scaler: WindowScaler | None = None
+        target_scaler_name = payload.get("target_scaler_file")
+        if target_scaler_name is not None:
+            target_scaler_path = path / str(target_scaler_name)
+            if not target_scaler_path.is_file():
+                raise BundleError(f"missing target scaler file: {target_scaler_path}")
+            try:
+                target_feature_scaler = WindowScaler.load(target_scaler_path)
+            except (ValueError, KeyError, TypeError) as exc:
+                raise BundleError(
+                    f"invalid target scaler file {target_scaler_path}: {exc}"
+                ) from exc
+            if target_feature_scaler.channel_names != target_feature_names:
+                raise BundleError("target-feature scaler order does not match bundle metadata")
         target_names = tuple(str(name) for name in payload["target_names"])
         horizons = tuple(int(h) for h in payload["horizons"])
         quantile_levels = tuple(float(level) for level in (payload.get("quantile_levels") or ()))
@@ -322,6 +356,7 @@ class SequenceModelBundle:
                 horizons=horizons,
                 quantile_levels=quantile_levels,
                 target_ranges=target_ranges,
+                target_feature_scaler=target_feature_scaler,
             )
             return cls(
                 model_kind=str(payload["model_kind"]),
@@ -339,6 +374,7 @@ class SequenceModelBundle:
                 device="cpu",
                 quantile_levels=quantile_levels,
                 target_ranges=target_ranges,
+                target_feature_scaler=target_feature_scaler,
                 onnx_file=str(onnx_name),
                 onnx_sha256=onnx_expected,
                 backend="onnx",
@@ -354,6 +390,7 @@ class SequenceModelBundle:
             output_mode=str(payload.get("output", "sigmoid")),
             quantile_levels=quantile_levels,
             target_ranges=ordered_ranges,
+            window_h=int(payload["window_h"]),
         )
         try:
             torch, _, _ = require_torch()
@@ -385,6 +422,7 @@ class SequenceModelBundle:
             device=resolved_device,
             quantile_levels=quantile_levels,
             target_ranges=target_ranges,
+            target_feature_scaler=target_feature_scaler,
             onnx_file=str(onnx_name) if onnx_name is not None else None,
             onnx_sha256=onnx_expected,
             backend="torch",
