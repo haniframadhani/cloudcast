@@ -6,6 +6,8 @@ build-backend = "hatchling.build"
 name = "cloudcast"
 version = "0.1.0"
 description = "Cloud-cover forecasting from Open-Meteo historical data (one model per site)"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

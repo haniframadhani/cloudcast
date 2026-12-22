@@ -23,6 +23,7 @@ data/*/processed/
 
 # Trained weights are not committed (AGENTS.md rule 10)
 models/*/*/
+models/*.json
 
 # Per-run training checkpoints (weights + optimizer + RNG state)
 experiments/*/*/checkpoints/
